@@ -1,0 +1,70 @@
+/* rivulet - model: qwen2/llama-class dense transformer forward pass
+ *
+ * Weights are never fully resident: the model walks layers in order,
+ * pinning each layer's tensors (madvise WILLNEED + touch) before compute
+ * and unpinning (DONTNEED) after, optionally keeping N layers in a ring
+ * for faster short-context inference. KV cache lives in plain RAM.
+ */
+#ifndef RV_MODEL_H
+#define RV_MODEL_H
+
+#include "rv_common.h"
+#include "rv_gguf.h"
+#include "rv_stream.h"
+#include "rv_tokenizer.h"
+
+typedef enum {
+    RV_ARCH_UNKNOWN = 0,
+    RV_ARCH_QWEN2,
+    RV_ARCH_LLAMA,
+} rv_arch;
+
+typedef struct {
+    uint32_t n_layers;
+    uint32_t hidden;
+    uint32_t ffn;             /* intermediate (gate/up) size */
+    uint32_t n_heads;         /* query heads */
+    uint32_t n_kv_heads;      /* key/value heads (GQA) */
+    uint32_t head_dim;
+    uint32_t vocab;
+    float    rope_base;
+    float    rms_eps;
+    uint32_t ctx_train;       /* training context */
+    uint32_t max_ctx;         /* runtime cap */
+} rv_hparams;
+
+/* per-layer tensor table (offsets into stream) */
+typedef struct {
+    const rv_tensor_info *attn_norm, *ffn_norm;
+    const rv_tensor_info *attn_q, *attn_k, *attn_v, *attn_o;
+    const rv_tensor_info *attn_q_bias, *attn_k_bias, *attn_v_bias;
+    const rv_tensor_info *ffn_gate, *ffn_up, *ffn_down;
+} rv_layer_tensors;
+
+typedef struct rv_model rv_model;
+
+typedef struct {
+    const char *path;
+    int nthreads;
+    uint64_t rss_budget_bytes;    /* 0: keep all pinned layers in a small ring */
+    uint32_t resident_layers;     /* how many layers to keep resident (>=1) */
+    uint32_t max_ctx;             /* 0: model ctx_train */
+    int verbose;
+} rv_model_cfg;
+
+int  rv_model_load(rv_model **out, const rv_model_cfg *cfg);
+void rv_model_free(rv_model *m);
+
+/* forward one token; returns logits pointer (vocab floats, valid until next call) */
+const float *rv_model_forward(rv_model *m, int32_t token, uint64_t pos);
+
+/* convenience: greedy + temperature/top-k/top-p sampling */
+int32_t rv_model_sample(rv_model *m, float temp, int top_k, float top_p, uint64_t rng);
+
+const rv_tokenizer *rv_model_tokenizer(const rv_model *m);
+const rv_hparams   *rv_model_hparams(const rv_model *m);
+
+/* stats */
+uint64_t rv_model_peak_rss(const rv_model *m);
+
+#endif

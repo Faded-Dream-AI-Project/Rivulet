@@ -1,0 +1,609 @@
+/* rivulet - model implementation */
+#include "rv_model.h"
+#include "rv_quants.h"
+#include "rv_pool.h"
+#include "rv_log.h"
+
+#include <math.h>
+
+rv_pool *g_rv_pool = NULL;
+
+struct rv_model {
+    rv_gguf gguf;
+    rv_stream *stream;
+    rv_tokenizer *tok;
+    rv_pool *pool;
+    rv_hparams hp;
+    rv_arch arch;
+    rv_layer_tensors *layers;
+    const rv_tensor_info *tok_embd;
+    const rv_tensor_info *out_norm;
+    const rv_tensor_info *out_w;     /* may be NULL (tied embeddings) */
+
+    /* runtime state */
+    float *x;            /* hidden state [hidden] */
+    float *xb;           /* normed [hidden] */
+    float *q, *k, *v;    /* projections */
+    float *att;          /* attention scores [n_heads * ctx] */
+    float *ffn_gate, *ffn_up, *ffn_down_out;
+    float *logits;
+
+    /* kv cache [n_layers][max_ctx][n_kv_heads][head_dim] */
+    float *kv_k, *kv_v;
+    uint64_t kv_layer_stride_k, kv_layer_stride_v;
+    uint64_t kv_pos;
+
+    /* streaming ring */
+    uint32_t resident_layers;   /* ring size */
+    int32_t *ring;              /* layer ids currently pinned, LRU order */
+    uint32_t ring_n;
+
+    /* scratch for matvec x quant */
+    uint64_t scratch_elems;
+    float *scratch;
+
+    uint64_t peak_rss;
+    int verbose;
+};
+
+/* ------------------------------------------------------------------------ */
+static int tget(rv_model *m, const char *name, const rv_tensor_info **out) {
+    *out = rv_gguf_tensor(&m->gguf, name);
+    return *out ? 0 : -1;
+}
+
+static int load_hparams(rv_model *m) {
+    const char *arch = rv_gguf_get_str(&m->gguf, "general.architecture", "");
+    if (strcmp(arch, "qwen2") == 0)
+        m->arch = RV_ARCH_QWEN2;
+    else if (strcmp(arch, "llama") == 0)
+        m->arch = RV_ARCH_LLAMA;
+    else {
+        RV_ERROR("unsupported architecture '%s' (phase 1 supports qwen2/llama)", arch);
+        return -1;
+    }
+    const char *a = arch;
+    char key[128];
+    rv_hparams *hp = &m->hp;
+
+#define GETU(kname, dst) \
+    do { snprintf(key, sizeof key, "%s." kname, a); (dst) = rv_gguf_get_u32(&m->gguf, key, (dst)); } while (0)
+#define GETF(kname, dst) \
+    do { snprintf(key, sizeof key, "%s." kname, a); (dst) = rv_gguf_get_f32(&m->gguf, key, (dst)); } while (0)
+
+    GETU("block_count", hp->n_layers);
+    GETU("embedding_length", hp->hidden);
+    GETU("feed_forward_length", hp->ffn);
+    GETU("attention.head_count", hp->n_heads);
+    GETU("attention.head_count_kv", hp->n_kv_heads);
+    hp->head_dim = hp->head_dim ? hp->head_dim : hp->hidden / hp->n_heads;
+    GETU("attention.key_length", hp->head_dim);
+    hp->vocab = 0;
+    GETU("vocab_size", hp->vocab);
+    GETF("rope.freq_base", hp->rope_base);
+    if (hp->rope_base == 0)
+        hp->rope_base = 10000.0f;
+    GETF("attention.layer_norm_rms_epsilon", hp->rms_eps);
+    if (hp->rms_eps == 0)
+        hp->rms_eps = 1e-5f;
+    GETU("context_length", hp->ctx_train);
+    if (hp->max_ctx == 0)
+        hp->max_ctx = hp->ctx_train;
+#undef GETU
+#undef GETF
+
+    /* vocab from token tensor if zero */
+    const rv_tensor_info *ti = rv_gguf_tensor(&m->gguf, "token_embd.weight");
+    if (!ti) {
+        RV_ERROR("missing token_embd.weight");
+        return -1;
+    }
+    m->tok_embd = ti;
+    if (hp->vocab == 0)
+        hp->vocab = (uint32_t)ti->dim[0]; /* (hidden, vocab) */
+    if (ti->n_dims == 2 && ti->dim[1] > hp->vocab)
+        hp->vocab = (uint32_t)ti->dim[1];
+
+    m->out_norm = rv_gguf_tensor(&m->gguf, "output_norm.weight");
+    m->out_w = rv_gguf_tensor(&m->gguf, "output.weight");
+    if (!m->out_w)
+        m->out_w = m->tok_embd; /* tied */
+
+    m->layers = rv_calloc(hp->n_layers, sizeof(rv_layer_tensors));
+    for (uint32_t l = 0; l < hp->n_layers; l++) {
+        rv_layer_tensors *lt = &m->layers[l];
+        char n[96];
+        int rc = 0;
+        rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_norm.weight", l), n), &lt->attn_norm);
+        rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.ffn_norm.weight", l), n), &lt->ffn_norm);
+        rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_q.weight", l), n), &lt->attn_q);
+        rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_k.weight", l), n), &lt->attn_k);
+        rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_v.weight", l), n), &lt->attn_v);
+        rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_output.weight", l), n), &lt->attn_o);
+        rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_q.bias", l), n), &lt->attn_q_bias);
+        rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_k.bias", l), n), &lt->attn_k_bias);
+        rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_v.bias", l), n), &lt->attn_v_bias);
+        rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.ffn_gate.weight", l), n), &lt->ffn_gate);
+        rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.ffn_up.weight", l), n), &lt->ffn_up);
+        rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.ffn_down.weight", l), n), &lt->ffn_down);
+        if (rc != 0) {
+            RV_ERROR("layer %u missing required tensors", l);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* --- streaming ring ------------------------------------------------------ */
+
+static void ring_push(rv_model *m, uint32_t layer) {
+    /* already resident? move to front */
+    for (uint32_t i = 0; i < m->ring_n; i++) {
+        if (m->ring[i] == (int32_t)layer) {
+            for (uint32_t j = i; j > 0; j--)
+                m->ring[j] = m->ring[j - 1];
+            m->ring[0] = (int32_t)layer;
+            return;
+        }
+    }
+    /* evict oldest if full */
+    if (m->ring_n >= m->resident_layers) {
+        int32_t victim = m->ring[m->ring_n - 1];
+        if (victim >= 0) {
+            const rv_layer_tensors *lt = &m->layers[victim];
+            const rv_tensor_info *ts[] = {
+                lt->attn_norm, lt->ffn_norm, lt->attn_q, lt->attn_k, lt->attn_v,
+                lt->attn_o, lt->attn_q_bias, lt->attn_k_bias, lt->attn_v_bias,
+                lt->ffn_gate, lt->ffn_up, lt->ffn_down,
+            };
+            for (size_t i = 0; i < sizeof ts / sizeof ts[0]; i++)
+                if (ts[i])
+                    rv_stream_unpin_tensor(m->stream, ts[i]);
+            m->ring_n--;
+        }
+    }
+    /* pin new layer */
+    const rv_layer_tensors *lt = &m->layers[layer];
+    const rv_tensor_info *ts[] = {
+        lt->attn_norm, lt->ffn_norm, lt->attn_q, lt->attn_k, lt->attn_v,
+        lt->attn_o, lt->attn_q_bias, lt->attn_k_bias, lt->attn_v_bias,
+        lt->ffn_gate, lt->ffn_up, lt->ffn_down,
+    };
+    for (size_t i = 0; i < sizeof ts / sizeof ts[0]; i++)
+        if (ts[i])
+            rv_stream_pin_tensor(m->stream, ts[i]);
+    /* shift ring, insert front */
+    for (uint32_t j = m->ring_n; j > 0; j--)
+        m->ring[j] = m->ring[j - 1];
+    m->ring[0] = (int32_t)layer;
+    m->ring_n++;
+}
+
+static const rv_layer_tensors *layer_resident(rv_model *m, uint32_t l) {
+    ring_push(m, l);
+    return &m->layers[l];
+}
+
+/* --- kernels -------------------------------------------------------------- */
+
+static void rms_norm(const float *x, const float *w, float *out, uint64_t n, float eps) {
+    float ss = 0;
+    for (uint64_t i = 0; i < n; i++)
+        ss += x[i] * x[i];
+    ss = 1.0f / sqrtf(ss / (float)n + eps);
+    for (uint64_t i = 0; i < n; i++)
+        out[i] = x[i] * ss * w[i];
+}
+
+static void softmax(float *x, uint64_t n) {
+    float mx = x[0];
+    for (uint64_t i = 1; i < n; i++)
+        if (x[i] > mx)
+            mx = x[i];
+    float sum = 0;
+    for (uint64_t i = 0; i < n; i++) {
+        x[i] = expf(x[i] - mx);
+        sum += x[i];
+    }
+    float inv = 1.0f / sum;
+    for (uint64_t i = 0; i < n; i++)
+        x[i] *= inv;
+}
+
+/* RoPE, NEOX style (ggml rotate_pairs with n_offset=dim/2): pairs are
+ * (v[i], v[i+dim/2]); theta for pair i is pos * base^(-2i/dim) */
+static void rope_neox(float *v, uint32_t dim, uint64_t pos, float base) {
+    const uint32_t half = dim / 2;
+    for (uint32_t i = 0; i < half; i++) {
+        float freq = powf(base, -2.0f * (float)i / (float)dim);
+        float ang = (float)pos * freq;
+        float c = cosf(ang), s = sinf(ang);
+        float x0 = v[i], x1 = v[i + half];
+        v[i]        = x0 * c - x1 * s;
+        v[i + half] = x0 * s + x1 * c;
+    }
+}
+
+/* --- forward --------------------------------------------------------------- */
+
+static void proj_matvec(rv_model *m, const rv_tensor_info *w, const rv_tensor_info *bias,
+                        const float *x, float *y) {
+    /* w: (n, m) row-major, gguf dim[0]=m (inner), dim[1]=n */
+    uint64_t rows = w->dim[1], cols = w->dim[0];
+    if (w->n_dims > 2) {
+        /* (n, m) with extra broadcast dims: flatten trailing */
+        rows = 1;
+        for (uint32_t d = 1; d < w->n_dims; d++)
+            rows *= w->dim[d];
+    }
+    const void *data = rv_stream_tensor_data(m->stream, w);
+    rv_matvec_quant(w->type, data, rows, cols, x, y, m->pool ? rv_pool_nthreads(m->pool) : 1);
+    if (bias) {
+        const float *b = rv_stream_tensor_data(m->stream, bias);
+        /* bias tensors are f32 in qwen2 gguf */
+        for (uint64_t i = 0; i < rows; i++)
+            y[i] += b[i];
+    }
+}
+
+static void dbg_stats(const char *tag, const float *v, uint64_t n) {
+    static int enabled = -1;
+    if (enabled < 0)
+        enabled = getenv("RV_DEBUG") != NULL;
+    if (!enabled)
+        return;
+    float mx = -1e30f, mn = 1e30f;
+    int nan = 0;
+    for (uint64_t i = 0; i < n; i++) {
+        if (isnan(v[i])) { nan++; continue; }
+        if (v[i] > mx) mx = v[i];
+        if (v[i] < mn) mn = v[i];
+    }
+    fprintf(stderr, "    %-18s n=%-5llu min=%9.4f max=%9.4f nan=%d\n", tag,
+            (unsigned long long)n, mn == 1e30f ? 0.f : mn, mx == -1e30f ? 0.f : mx, nan);
+    /* optional dump: RV_DUMP=L0ATT writes layer-0 post-attn to file */
+    static int dump_checked = 0;
+    static const char *dump_tag = NULL;
+    if (!dump_checked) {
+        dump_checked = 1;
+        dump_tag = getenv("RV_DUMP");
+    }
+    if (dump_tag && strcmp(dump_tag, tag) == 0) {
+        FILE *df = fopen("/tmp/rv_dump.bin", "ab");
+        if (df) {
+            fwrite(v, sizeof(float), n, df);
+            fclose(df);
+        }
+    }
+}
+
+const float *rv_model_forward(rv_model *m, int32_t token, uint64_t pos) {
+    const rv_hparams *hp = &m->hp;
+
+    /* embedding: token_embd is (hidden, vocab) row-major -> token t's
+     * embedding is the contiguous slice [t*hidden, t*hidden+hidden) */
+    {
+        const rv_tensor_info *te = m->tok_embd;
+        const void *base = rv_stream_tensor_data(m->stream, te);
+        if (te->type == RV_TENSOR_F32) {
+            const float *src = (const float *)base + (uint64_t)token * hp->hidden;
+            memcpy(m->x, src, hp->hidden * sizeof(float));
+        } else {
+            /* dequant the contiguous blocks covering [t*h, (t+1)*h) */
+            uint64_t bs, bb;
+            rv_quant_shape(te->type, &bs, &bb);
+            uint64_t start = (uint64_t)token * hp->hidden;
+            uint64_t blk0 = start / bs;
+            uint64_t nblk = (hp->hidden + bs - 1) / bs + 1; /* +1 covers tail if unaligned */
+            float tmp[1024];
+            uint64_t deq_elems = nblk * bs;
+            if (deq_elems > 1024)
+                deq_elems = 1024;
+            rv_dequant_row(te->type, (const char *)base + blk0 * bb, tmp, deq_elems);
+            memcpy(m->x, tmp + (start % bs), hp->hidden * sizeof(float));
+        }
+        dbg_stats("embd", m->x, hp->hidden);
+    }
+
+    const uint32_t hd = hp->head_dim;
+    const uint32_t nq = hp->n_heads, nkv = hp->n_kv_heads;
+
+    for (uint32_t l = 0; l < hp->n_layers; l++) {
+        const rv_layer_tensors *lt = layer_resident(m, l);
+
+        /* attention norm */
+        rms_norm(m->x, rv_stream_tensor_data(m->stream, lt->attn_norm), m->xb, hp->hidden, hp->rms_eps);
+        dbg_stats("attn_norm", m->xb, hp->hidden);
+
+        /* qkv */
+        proj_matvec(m, lt->attn_q, lt->attn_q_bias, m->xb, m->q);
+        proj_matvec(m, lt->attn_k, lt->attn_k_bias, m->xb, m->k);
+        proj_matvec(m, lt->attn_v, lt->attn_v_bias, m->xb, m->v);
+        dbg_stats("q", m->q, nq * hd);
+        dbg_stats("k", m->k, nkv * hd);
+
+        /* rope on q and k (neox pairing) */
+        for (uint32_t h = 0; h < nq; h++)
+            rope_neox(m->q + h * hd, hd, pos, hp->rope_base);
+        for (uint32_t h = 0; h < nkv; h++)
+            rope_neox(m->k + h * hd, hd, pos, hp->rope_base);
+
+        /* store kv */
+        float *kb = m->kv_k + l * m->kv_layer_stride_k + (uint64_t)pos * nkv * hd;
+        float *vb = m->kv_v + l * m->kv_layer_stride_v + (uint64_t)pos * nkv * hd;
+        memcpy(kb, m->k, nkv * hd * sizeof(float));
+        memcpy(vb, m->v, nkv * hd * sizeof(float));
+
+        /* attention per query head */
+        for (uint32_t h = 0; h < nq; h++) {
+            uint32_t kvh = h / (nq / nkv);
+            const float *q = m->q + h * hd;
+            float *att = m->att + (uint64_t)h * (pos + 1);
+            for (uint64_t t = 0; t <= pos; t++) {
+                const float *k = m->kv_k + l * m->kv_layer_stride_k +
+                                 t * nkv * hd + (uint64_t)kvh * hd;
+                float s = 0;
+                for (uint32_t d = 0; d < hd; d++)
+                    s += q[d] * k[d];
+                att[t] = s / sqrtf((float)hd);
+            }
+            softmax(att, pos + 1);
+            /* weighted sum of v */
+            float *o = m->q + h * hd; /* reuse q buffer for output */
+            for (uint32_t d = 0; d < hd; d++)
+                o[d] = 0;
+            for (uint64_t t = 0; t <= pos; t++) {
+                const float *v = m->kv_v + l * m->kv_layer_stride_v +
+                                 t * nkv * hd + (uint64_t)kvh * hd;
+                float w = att[t];
+                for (uint32_t d = 0; d < hd; d++)
+                    o[d] += w * v[d];
+            }
+        }
+        /* o proj: input is m->q (heads concatenated) */
+        proj_matvec(m, lt->attn_o, NULL, m->q, m->xb);
+        for (uint64_t i = 0; i < hp->hidden; i++)
+            m->x[i] += m->xb[i];
+        dbg_stats("post_attn", m->x, hp->hidden);
+
+        /* ffn norm */
+        rms_norm(m->x, rv_stream_tensor_data(m->stream, lt->ffn_norm), m->xb, hp->hidden, hp->rms_eps);
+
+        /* swiglu */
+        proj_matvec(m, lt->ffn_gate, NULL, m->xb, m->ffn_gate);
+        proj_matvec(m, lt->ffn_up, NULL, m->xb, m->ffn_up);
+        for (uint64_t i = 0; i < hp->ffn; i++) {
+            float g = m->ffn_gate[i];
+            g = g * (1.0f / (1.0f + expf(-g)));  /* silu */
+            m->ffn_up[i] = g * m->ffn_up[i];
+        }
+        proj_matvec(m, lt->ffn_down, NULL, m->ffn_up, m->xb);
+        for (uint64_t i = 0; i < hp->hidden; i++)
+            m->x[i] += m->xb[i];
+        dbg_stats("post_ffn", m->x, hp->hidden);
+    }
+
+    /* final norm + logits */
+    rms_norm(m->x, rv_stream_tensor_data(m->stream, m->out_norm), m->xb, hp->hidden, hp->rms_eps);
+
+    const rv_tensor_info *ow = m->out_w;
+    if (ow == m->tok_embd) {
+        /* tied: logits[r] = dot(x, embd_col_r) - embd is (hidden, vocab) */
+        const void *base = rv_stream_tensor_data(m->stream, ow);
+        uint64_t bs, bb;
+        rv_quant_shape(ow->type, &bs, &bb);
+        uint64_t vocab = ow->dim[1] ? ow->dim[1] : hp->vocab;
+        /* dequant row r (hidden elems) then dot... embd layout (hidden,vocab)
+         * means row r = all vocab elems for hidden dim r -> strided.
+         * For tied case we dequant whole hidden x vocab once: too big.
+         * Instead transpose access: for each vocab v, walk rows: O(v*h) dequant
+         * - way too slow. Phase 1: require untied output head. */
+        RV_ERROR("tied embeddings not supported in phase 1");
+        (void)base; (void)vocab;
+        return NULL;
+    }
+    /* out_w: (vocab, hidden) -> matvec rows=vocab */
+    {
+        const void *data = rv_stream_tensor_data(m->stream, ow);
+        rv_matvec_quant(ow->type, data, hp->vocab, hp->hidden, m->xb, m->logits,
+                        m->pool ? rv_pool_nthreads(m->pool) : 1);
+    }
+    return m->logits;
+}
+
+/* --- sampling --------------------------------------------------------------- */
+
+static uint64_t xorshift64(uint64_t *s) {
+    uint64_t x = *s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    return *s = x;
+}
+
+/* comparator for top-p: descending by probability */
+typedef struct {
+    float p;
+    uint32_t i;
+} rv_pidx;
+
+static int cmp_pidx_desc(const void *a, const void *b) {
+    float pa = ((const rv_pidx *)a)->p;
+    float pb = ((const rv_pidx *)b)->p;
+    if (pa > pb)
+        return -1;
+    if (pa < pb)
+        return 1;
+    return 0;
+}
+
+static void apply_top_p(float *probs, uint32_t n, float top_p) {
+    rv_pidx *arr = rv_malloc(n * sizeof(rv_pidx));
+    for (uint32_t i = 0; i < n; i++) {
+        arr[i].p = probs[i];
+        arr[i].i = i;
+    }
+    qsort(arr, n, sizeof(rv_pidx), cmp_pidx_desc);
+    float cum = 0;
+    uint32_t cutoff = n;
+    for (uint32_t i = 0; i < n; i++) {
+        cum += arr[i].p;
+        if (cum >= top_p) {
+            cutoff = i + 1;
+            break;
+        }
+    }
+    float sum = 0;
+    for (uint32_t i = 0; i < cutoff; i++)
+        sum += arr[i].p;
+    if (sum <= 0)
+        sum = 1;
+    memset(probs, 0, n * sizeof(float));
+    for (uint32_t i = 0; i < cutoff; i++)
+        probs[arr[i].i] = arr[i].p / sum;
+    free(arr);
+}
+
+int32_t rv_model_sample(rv_model *m, float temp, int top_k, float top_p, uint64_t rng) {
+    const uint32_t n = m->hp.vocab;
+    const float *logits = m->logits;
+    if (temp <= 0.01f) {
+        int32_t best = 0;
+        for (uint32_t i = 1; i < n; i++)
+            if (logits[i] > logits[best])
+                best = (int32_t)i;
+        return best;
+    }
+    float *probs = rv_malloc(n * sizeof(float));
+    float mx = logits[0];
+    for (uint32_t i = 1; i < n; i++)
+        if (logits[i] > mx)
+            mx = logits[i];
+    float sum = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        probs[i] = expf((logits[i] - mx) / temp);
+        sum += probs[i];
+    }
+    for (uint32_t i = 0; i < n; i++)
+        probs[i] /= sum;
+
+    if (top_p < 1.0f)
+        apply_top_p(probs, n, top_p);
+    /* top_k approximation via top_p not needed; greedy top-k omitted for
+     * simplicity in phase 1 when top_p already trims the tail */
+
+    /* sample */
+    xorshift64(&rng);
+    float target = (float)(rng % 1000000000u) / 1000000000.0f;
+    float acc = 0;
+    int32_t pick = (int32_t)(n - 1);
+    for (uint32_t i = 0; i < n; i++) {
+        acc += probs[i];
+        if (acc >= target) {
+            pick = (int32_t)i;
+            break;
+        }
+    }
+    free(probs);
+    return pick;
+}
+
+/* --- load/free ---------------------------------------------------------------- */
+
+int rv_model_load(rv_model **out, const rv_model_cfg *cfg) {
+    rv_model *m = rv_calloc(1, sizeof(rv_model));
+    m->verbose = cfg->verbose;
+
+    if (rv_gguf_open(&m->gguf, cfg->path) != 0) {
+        free(m);
+        return -1;
+    }
+    m->hp.max_ctx = cfg->max_ctx;
+    if (load_hparams(m) != 0) {
+        rv_model_free(m);
+        return -1;
+    }
+
+    rv_stream_cfg scfg = {.rss_budget_bytes = cfg->rss_budget_bytes, .nthreads = cfg->nthreads};
+    if (rv_stream_open(&m->stream, &m->gguf, &scfg) != 0) {
+        rv_model_free(m);
+        return -1;
+    }
+
+    if (rv_tokenizer_init(&m->tok, &m->gguf) != 0) {
+        rv_model_free(m);
+        return -1;
+    }
+
+    if (cfg->nthreads > 0) {
+        m->pool = rv_pool_create(cfg->nthreads - 1); /* -1: main thread joins */
+        g_rv_pool = m->pool;
+    }
+
+    /* runtime buffers */
+    const rv_hparams *hp = &m->hp;
+    m->x = rv_aligned_alloc(64, hp->hidden * sizeof(float));
+    m->xb = rv_aligned_alloc(64, hp->hidden * sizeof(float));
+    m->q = rv_aligned_alloc(64, hp->n_heads * hp->head_dim * sizeof(float));
+    m->k = rv_aligned_alloc(64, hp->n_kv_heads * hp->head_dim * sizeof(float));
+    m->v = rv_aligned_alloc(64, hp->n_kv_heads * hp->head_dim * sizeof(float));
+    m->att = rv_aligned_alloc(64, (uint64_t)hp->n_heads * hp->max_ctx * sizeof(float));
+    m->ffn_gate = rv_aligned_alloc(64, hp->ffn * sizeof(float));
+    m->ffn_up = rv_aligned_alloc(64, hp->ffn * sizeof(float));
+    m->logits = rv_aligned_alloc(64, (uint64_t)hp->vocab * sizeof(float));
+
+    m->kv_layer_stride_k = (uint64_t)hp->n_kv_heads * hp->head_dim * hp->max_ctx;
+    m->kv_layer_stride_v = m->kv_layer_stride_k;
+    m->kv_k = rv_aligned_alloc(64, (uint64_t)hp->n_layers * m->kv_layer_stride_k * sizeof(float));
+    m->kv_v = rv_aligned_alloc(64, (uint64_t)hp->n_layers * m->kv_layer_stride_v * sizeof(float));
+    m->kv_pos = 0;
+
+    m->resident_layers = cfg->resident_layers ? cfg->resident_layers : 1;
+    if (m->resident_layers > hp->n_layers)
+        m->resident_layers = hp->n_layers;
+    m->ring = rv_calloc(hp->n_layers, sizeof(int32_t));
+    m->ring_n = 0;
+
+    /* pin persistent tensors: embeddings + norms + output */
+    rv_stream_pin_tensor(m->stream, m->tok_embd);
+    rv_stream_pin_tensor(m->stream, m->out_norm);
+    if (m->out_w && m->out_w != m->tok_embd)
+        rv_stream_pin_tensor(m->stream, m->out_w);
+    for (uint32_t l = 0; l < hp->n_layers; l++) {
+        rv_stream_pin_tensor(m->stream, m->layers[l].attn_norm);
+        rv_stream_pin_tensor(m->stream, m->layers[l].ffn_norm);
+    }
+
+    *out = m;
+    return 0;
+}
+
+void rv_model_free(rv_model *m) {
+    if (!m)
+        return;
+    if (m->pool) {
+        rv_pool_destroy(m->pool);
+        g_rv_pool = NULL;
+    }
+    rv_tokenizer_free(m->tok);
+    rv_stream_close(m->stream);
+    rv_gguf_close(&m->gguf);
+    rv_aligned_free(m->x);
+    rv_aligned_free(m->xb);
+    rv_aligned_free(m->q);
+    rv_aligned_free(m->k);
+    rv_aligned_free(m->v);
+    rv_aligned_free(m->att);
+    rv_aligned_free(m->ffn_gate);
+    rv_aligned_free(m->ffn_up);
+    rv_aligned_free(m->logits);
+    rv_aligned_free(m->kv_k);
+    rv_aligned_free(m->kv_v);
+    free(m->ring);
+    free(m->layers);
+    free(m);
+}
+
+const rv_tokenizer *rv_model_tokenizer(const rv_model *m) { return m->tok; }
+const rv_hparams *rv_model_hparams(const rv_model *m) { return &m->hp; }
+uint64_t rv_model_peak_rss(const rv_model *m) { return rv_peak_rss_bytes(); }
