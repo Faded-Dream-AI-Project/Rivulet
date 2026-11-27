@@ -25,7 +25,13 @@ typedef struct rv_tokenizer rv_tokenizer;
 int  rv_tokenizer_init(rv_tokenizer **out, const rv_gguf *g);
 void rv_tokenizer_free(rv_tokenizer *t);
 
-/* encode utf-8 text; returns token ids (caller frees) */
+/* encode utf-8 text; returns token ids (caller frees).
+ * If allow_special, substrings matching control/unused token texts
+ * (e.g. "<|im_start|>") encode to their single special id. */
+int  rv_tokenizer_encode_ex(const rv_tokenizer *t, const char *text,
+                            bool allow_special, int32_t **ids, uint64_t *n);
+
+/* plain BPE (special token texts are NOT special) */
 int  rv_tokenizer_encode(const rv_tokenizer *t, const char *text,
                          int32_t **ids, uint64_t *n);
 

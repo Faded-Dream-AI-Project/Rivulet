@@ -29,10 +29,14 @@ build/test_gguf: tests/test_gguf.c $(SRC) | build
 build/test_tokenizer: tests/test_tokenizer.c $(SRC) | build
 	$(CC) $(CFLAGS) -o $@ tests/test_tokenizer.c $(SRC) $(LDFLAGS)
 
-test: build/test_quants build/test_gguf build/test_tokenizer
+build/test_special: tests/test_special.c $(SRC) | build
+	$(CC) $(CFLAGS) -o $@ tests/test_special.c $(SRC) $(LDFLAGS)
+
+test: build/test_quants build/test_gguf build/test_tokenizer build/test_special
 	./build/test_quants
 	./build/test_gguf
 	./build/test_tokenizer
+	./build/test_special
 
 clean:
 	rm -rf build

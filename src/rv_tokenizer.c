@@ -561,9 +561,109 @@ void rv_tokenizer_free(rv_tokenizer *t) {
     free(t);
 }
 
+/* plain BPE encode (special token texts are not special) */
 int rv_tokenizer_encode(const rv_tokenizer *t, const char *text,
                         int32_t **ids_out, uint64_t *n_out) {
+    return rv_tokenizer_encode_ex(t, text, false, ids_out, n_out);
+}
+
+/* encode with optional special-token pre-scan: control/unused token texts
+ * are matched greedily left-to-right and emit their single id. */
+int rv_tokenizer_encode_ex(const rv_tokenizer *t, const char *text,
+                           bool allow_special, int32_t **ids_out, uint64_t *n_out) {
     uint64_t n = strlen(text);
+
+    if (allow_special) {
+        /* collect special token texts (types 2 control, 3 user-defined,
+         * 4 unused), longest first; scan input left to right; on match
+         * emit id directly */
+        typedef struct { const char *s; uint64_t len; int32_t id; } spec_t;
+        spec_t specs[512];
+        uint32_t n_spec = 0;
+        for (uint32_t i = 0; i < t->n_vocab && n_spec < 512; i++) {
+            if (t->token_type[i] == 2 || t->token_type[i] == 3 || t->token_type[i] == 4) {
+                uint64_t l = strlen(t->tokens[i]);
+                if (l >= 2) { /* ignore 0/1-char specials */
+                    specs[n_spec].s = t->tokens[i];
+                    specs[n_spec].len = l;
+                    specs[n_spec].id = (int32_t)i;
+                    n_spec++;
+                }
+            }
+        }
+        /* sort by length desc (greedy longest match) */
+        for (uint32_t a = 0; a + 1 < n_spec; a++)
+            for (uint32_t b = 0; b + 1 < n_spec - a; b++)
+                if (specs[b].len < specs[b + 1].len) {
+                    spec_t tmp = specs[b];
+                    specs[b] = specs[b + 1];
+                    specs[b + 1] = tmp;
+                }
+
+        int32_t *out = rv_malloc(n + 16 > 16 ? (n / 2 + 16) * sizeof(int32_t) : 16 * sizeof(int32_t));
+        uint64_t out_n = 0, out_cap = n / 2 + 16;
+        uint64_t i = 0;
+        while (i < n) {
+            /* try specials at this offset */
+            uint32_t hit = UINT32_MAX;
+            for (uint32_t s = 0; s < n_spec; s++) {
+                if (specs[s].len <= n - i &&
+                    memcmp(text + i, specs[s].s, specs[s].len) == 0) {
+                    hit = s;
+                    break;
+                }
+            }
+            if (hit != UINT32_MAX) {
+                if (out_n == out_cap) {
+                    out_cap *= 2;
+                    out = rv_realloc(out, out_cap * sizeof(int32_t));
+                }
+                out[out_n++] = specs[hit].id;
+                i += specs[hit].len;
+                continue;
+            }
+            /* ordinary text until next special start: find the earliest
+             * position where any special begins; cheaper approach - scan
+             * forward one byte at a time checking '<' as a heuristic start,
+             * but be safe: just check every byte */
+            uint64_t j = i + 1;
+            while (j < n) {
+                bool any = false;
+                for (uint32_t s = 0; s < n_spec; s++) {
+                    if (specs[s].len <= n - j &&
+                        memcmp(text + j, specs[s].s, specs[s].len) == 0) {
+                        any = true;
+                        break;
+                    }
+                }
+                if (any)
+                    break;
+                j++;
+            }
+            /* encode [i, j) as plain BPE and append */
+            char *seg = rv_malloc(j - i + 1);
+            memcpy(seg, text + i, j - i);
+            seg[j - i] = 0;
+            int32_t *sub;
+            uint64_t n_sub;
+            rv_tokenizer_encode_ex(t, seg, false, &sub, &n_sub);
+            while (out_n + n_sub > out_cap) {
+                out_cap *= 2;
+                out = rv_realloc(out, out_cap * sizeof(int32_t));
+            }
+            memcpy(out + out_n, sub, n_sub * sizeof(int32_t));
+            out_n += n_sub;
+            free(sub);
+            free(seg);
+            i = j;
+        }
+        *ids_out = out;
+        *n_out = out_n;
+        return 0;
+    }
+
+    uint64_t unused = n;
+    (void)unused;
     pieces_t ps = {0};
     pretokenize(text, n, &ps);
 

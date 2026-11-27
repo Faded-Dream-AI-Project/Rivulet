@@ -31,7 +31,9 @@ static void usage(void) {
         "  -c, --ctx N            context cap (default: model training ctx)\n"
         "  -r, --resident N       resident layer ring (default 1, model layers = fully resident)\n"
         "  --temp F               sampling temperature (default 0 = greedy)\n"
+        "  --top-k N              top-k sampling (default 0 = off)\n"
         "  --top-p F              nucleus sampling cutoff (default 0.95)\n"
+        "  --chat                 apply ChatML template (qwen instruct models)\n"
         "  --perplexity FILE      compute perplexity of a text file and exit\n"
         "  --info                 print model info and exit\n"
         "  -h, --help             this help\n",
@@ -48,6 +50,8 @@ int main(int argc, char **argv) {
     uint32_t resident = 1;
     float temp = 0.0f;
     float top_p = 0.95f;
+    int top_k = 0;
+    bool chat_mode = false;
     bool info_only = false;
 
     static const struct option longopts[] = {
@@ -58,7 +62,9 @@ int main(int argc, char **argv) {
         {"ctx", required_argument, NULL, 'c'},
         {"resident", required_argument, NULL, 'r'},
         {"temp", required_argument, NULL, 1000},
+        {"top-k", required_argument, NULL, 1004},
         {"top-p", required_argument, NULL, 1001},
+        {"chat", no_argument, NULL, 1005},
         {"perplexity", required_argument, NULL, 1002},
         {"info", no_argument, NULL, 1003},
         {"help", no_argument, NULL, 'h'},
@@ -74,7 +80,9 @@ int main(int argc, char **argv) {
         case 'c': ctx = (uint32_t)strtoul(optarg, NULL, 10); break;
         case 'r': resident = (uint32_t)strtoul(optarg, NULL, 10); break;
         case 1000: temp = strtof(optarg, NULL); break;
+        case 1004: top_k = atoi(optarg); break;
         case 1001: top_p = strtof(optarg, NULL); break;
+        case 1005: chat_mode = true; break;
         case 1002: ppl_file = optarg; break;
         case 1003: info_only = true; break;
         case 'h':
@@ -179,7 +187,23 @@ int main(int argc, char **argv) {
 
     int32_t *ids = NULL;
     uint64_t n_ids = 0;
-    if (prompt) {
+    if (chat_mode) {
+        /* ChatML (qwen2/qwen2.5 instruct):
+         * <|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n */
+        if (!prompt) {
+            RV_ERROR("--chat requires -p");
+            return 1;
+        }
+        char buf[65536];
+        int w = snprintf(buf, sizeof buf,
+                         "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n",
+                         prompt);
+        if (w < 0 || (size_t)w >= sizeof buf) {
+            RV_ERROR("prompt too long for chat template");
+            return 1;
+        }
+        rv_tokenizer_encode_ex(tok, buf, true, &ids, &n_ids);
+    } else if (prompt) {
         rv_tokenizer_encode(tok, prompt, &ids, &n_ids);
     } else {
         const char *def = "Hello";
@@ -201,13 +225,15 @@ int main(int argc, char **argv) {
             break;
         int32_t next;
         if (temp > 0.01f)
-            next = rv_model_sample(m, temp, 0, top_p, 0x9E3779B97F4A7C15ull ^ pos);
+            next = rv_model_sample(m, temp, top_k, top_p, 0x9E3779B97F4A7C15ull ^ pos);
         else
             next = rv_model_sample(m, 0, 0, 1.0f, 0);
-        if (next == eos)
+        if (next == eos || (chat_mode && strcmp(rv_tokenizer_token_text(tok, next), "<|im_end|>") == 0))
             break;
         char *piece = rv_tokenizer_decode(tok, &next, 1);
         fputs(piece, stdout);
+        if (getenv("RV_TRACE"))
+            fprintf(stderr, "[%d]", next);
         fflush(stdout);
         free(piece);
         cur = next;

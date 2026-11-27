@@ -464,6 +464,27 @@ static void apply_top_p(float *probs, uint32_t n, float top_p) {
     free(arr);
 }
 
+/* keep only the k most probable tokens, renormalized */
+static void apply_top_k(float *probs, uint32_t n, uint32_t k) {
+    if (k == 0 || k >= n)
+        return;
+    rv_pidx *arr = rv_malloc(n * sizeof(rv_pidx));
+    for (uint32_t i = 0; i < n; i++) {
+        arr[i].p = probs[i];
+        arr[i].i = i;
+    }
+    qsort(arr, n, sizeof(rv_pidx), cmp_pidx_desc);
+    float sum = 0;
+    for (uint32_t i = 0; i < k; i++)
+        sum += arr[i].p;
+    if (sum <= 0)
+        sum = 1;
+    memset(probs, 0, n * sizeof(float));
+    for (uint32_t i = 0; i < k; i++)
+        probs[arr[i].i] = arr[i].p / sum;
+    free(arr);
+}
+
 int32_t rv_model_sample(rv_model *m, float temp, int top_k, float top_p, uint64_t rng) {
     const uint32_t n = m->hp.vocab;
     const float *logits = m->logits;
@@ -487,10 +508,10 @@ int32_t rv_model_sample(rv_model *m, float temp, int top_k, float top_p, uint64_
     for (uint32_t i = 0; i < n; i++)
         probs[i] /= sum;
 
+    if (top_k > 0 && (uint32_t)top_k < n)
+        apply_top_k(probs, n, (uint32_t)top_k);
     if (top_p < 1.0f)
         apply_top_p(probs, n, top_p);
-    /* top_k approximation via top_p not needed; greedy top-k omitted for
-     * simplicity in phase 1 when top_p already trims the tail */
 
     /* sample */
     xorshift64(&rng);
