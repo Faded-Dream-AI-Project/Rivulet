@@ -1,0 +1,26 @@
+#version 450
+/* rivulet matvec: y[i*rows + r] = sum_c W[r*cols + c] * x[i*cols + c]
+ * one invocation per (i, r) pair; iid = i*rows + r */
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer WBuf { float w[]; };
+layout(std430, binding = 1) readonly buffer XBuf { float x[]; };
+layout(std430, binding = 2) writeonly buffer YBuf { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint cols;
+    uint n;
+} p;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.rows * p.n) return;
+    uint i = idx / p.rows;
+    uint r = idx % p.rows;
+    const uint cols = p.cols;
+    float acc = 0.0;
+    for (uint c = 0; c < cols; c++)
+        acc += w[r * cols + c] * x[i * cols + c];
+    y[idx] = acc;
+}

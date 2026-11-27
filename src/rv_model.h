@@ -49,6 +49,7 @@ typedef struct {
     uint64_t rss_budget_bytes;    /* 0: keep all pinned layers in a small ring */
     uint32_t resident_layers;     /* how many layers to keep resident (>=1) */
     uint32_t max_ctx;             /* 0: model ctx_train */
+    int use_vk;                   /* optional Vulkan compute offload (F16/F32) */
     int verbose;
 } rv_model_cfg;
 

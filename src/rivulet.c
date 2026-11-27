@@ -52,6 +52,7 @@ int main(int argc, char **argv) {
     float top_p = 0.95f;
     int top_k = 0;
     bool chat_mode = false;
+    bool use_vk = false;
     bool info_only = false;
 
     static const struct option longopts[] = {
@@ -65,6 +66,7 @@ int main(int argc, char **argv) {
         {"top-k", required_argument, NULL, 1004},
         {"top-p", required_argument, NULL, 1001},
         {"chat", no_argument, NULL, 1005},
+        {"vk", no_argument, NULL, 1006},
         {"perplexity", required_argument, NULL, 1002},
         {"info", no_argument, NULL, 1003},
         {"help", no_argument, NULL, 'h'},
@@ -83,6 +85,7 @@ int main(int argc, char **argv) {
         case 1004: top_k = atoi(optarg); break;
         case 1001: top_p = strtof(optarg, NULL); break;
         case 1005: chat_mode = true; break;
+        case 1006: use_vk = true; break;
         case 1002: ppl_file = optarg; break;
         case 1003: info_only = true; break;
         case 'h':
@@ -103,6 +106,9 @@ int main(int argc, char **argv) {
         .rss_budget_bytes = 0,
         .resident_layers = resident,
         .max_ctx = ctx,
+#ifdef RV_HAVE_VK
+        .use_vk = use_vk,
+#endif
         .verbose = 1,
     };
     rv_model *m = NULL;

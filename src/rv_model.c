@@ -3,6 +3,9 @@
 #include "rv_quants.h"
 #include "rv_pool.h"
 #include "rv_log.h"
+#ifdef RV_HAVE_VK
+#include "rv_vk.h"
+#endif
 
 #include <math.h>
 
@@ -47,6 +50,12 @@ struct rv_model {
     /* scratch for matvec x quant */
     uint64_t scratch_elems;
     float *scratch;
+
+#ifdef RV_HAVE_VK
+    rv_vk *vk;              /* optional compute offload */
+    uint64_t vk_scratch_elems;
+    float *vk_scratch;      /* f32 staging for weight upload */
+#endif
 
     uint64_t peak_rss;
     int verbose;
@@ -243,7 +252,24 @@ static void proj_matvec(rv_model *m, const rv_tensor_info *w, const rv_tensor_in
             rows *= w->dim[d];
     }
     const void *data = rv_stream_tensor_data(m->stream, w);
-    rv_matvec_quant(w->type, data, rows, cols, x, y, m->pool ? rv_pool_nthreads(m->pool) : 1);
+    /* Vulkan offload for F32/F16 weights (unquantized models): dequant
+     * to a scratch F32 block then dispatch. Quantized blocks stay on the
+     * CPU AVX2 kernels (a GPU upload of int8 blocks needs the dequant in
+     * the shader - phase 2.1). */
+    if (m->vk && (w->type == RV_TENSOR_F16 || w->type == RV_TENSOR_F32) &&
+        rows * cols <= m->vk_scratch_elems) {
+        float *scratch = m->vk_scratch;
+        if (w->type == RV_TENSOR_F16) {
+            const uint16_t *h = (const uint16_t *)data;
+            for (uint64_t i = 0; i < rows * cols; i++)
+                scratch[i] = rv_f16_to_f32(h[i]);
+        } else {
+            memcpy(scratch, data, rows * cols * sizeof(float));
+        }
+        rv_vk_matvec(m->vk, scratch, rows, cols, x, y);
+    } else {
+        rv_matvec_quant(w->type, data, rows, cols, x, y, m->pool ? rv_pool_nthreads(m->pool) : 1);
+    }
     if (bias) {
         const float *b = rv_stream_tensor_data(m->stream, bias);
         /* bias tensors are f32 in qwen2 gguf */
@@ -393,22 +419,10 @@ const float *rv_model_forward(rv_model *m, int32_t token, uint64_t pos) {
     rms_norm(m->x, rv_stream_tensor_data(m->stream, m->out_norm), m->xb, hp->hidden, hp->rms_eps);
 
     const rv_tensor_info *ow = m->out_w;
-    if (ow == m->tok_embd) {
-        /* tied: logits[r] = dot(x, embd_col_r) - embd is (hidden, vocab) */
-        const void *base = rv_stream_tensor_data(m->stream, ow);
-        uint64_t bs, bb;
-        rv_quant_shape(ow->type, &bs, &bb);
-        uint64_t vocab = ow->dim[1] ? ow->dim[1] : hp->vocab;
-        /* dequant row r (hidden elems) then dot... embd layout (hidden,vocab)
-         * means row r = all vocab elems for hidden dim r -> strided.
-         * For tied case we dequant whole hidden x vocab once: too big.
-         * Instead transpose access: for each vocab v, walk rows: O(v*h) dequant
-         * - way too slow. Phase 1: require untied output head. */
-        RV_ERROR("tied embeddings not supported in phase 1");
-        (void)base; (void)vocab;
-        return NULL;
-    }
-    /* out_w: (vocab, hidden) -> matvec rows=vocab */
+    /* out_w: (vocab, hidden) row-major -> matvec rows=vocab, cols=hidden.
+     * Tied case: out_w == tok_embd, whose GGUF layout is ne=(hidden, vocab)
+     * = rows of `hidden` elements per vocab entry - the SAME linear layout
+     * as an untied output head, so the identical matvec path applies. */
     {
         const void *data = rv_stream_tensor_data(m->stream, ow);
         rv_matvec_quant(ow->type, data, hp->vocab, hp->hidden, m->xb, m->logits,
@@ -588,10 +602,8 @@ const float *rv_model_forward_batch(rv_model *m, const int32_t *tokens,
     rms_norm(m->bat_x + (T - 1) * H, rv_stream_tensor_data(m->stream, m->out_norm),
              m->xb, H, hp->rms_eps);
     const rv_tensor_info *ow = m->out_w;
-    if (ow == m->tok_embd) {
-        RV_ERROR("tied embeddings not supported in phase 1");
-        return NULL;
-    }
+    /* tied case (out_w == tok_embd): same linear layout as untied head
+     * (see rv_model_forward), standard matvec applies */
     {
         const void *data = rv_stream_tensor_data(m->stream, ow);
         rv_matvec_quant(ow->type, data, hp->vocab, hp->hidden, m->xb, m->logits,
@@ -778,6 +790,22 @@ int rv_model_load(rv_model **out, const rv_model_cfg *cfg) {
     m->bat_x = m->bat_xb = m->bat_q = m->bat_k = m->bat_v = NULL;
     m->bat_g = m->bat_u = NULL;
 
+#ifdef RV_HAVE_VK
+    m->vk = NULL;
+    m->vk_scratch = NULL;
+    m->vk_scratch_elems = 0;
+    if (cfg->use_vk) {
+        m->vk = rv_vk_create(cfg->verbose);
+        if (m->vk) {
+            /* largest F16/F32 weight we will offload: ffn (ffn x hidden) */
+            m->vk_scratch_elems = (uint64_t)hp->ffn * hp->hidden + 16;
+            m->vk_scratch = rv_aligned_alloc(64, m->vk_scratch_elems * sizeof(float));
+        } else {
+            RV_ERROR("vulkan requested but unavailable; continuing on CPU");
+        }
+    }
+#endif
+
     /* pin persistent tensors: embeddings + norms + output */
     rv_stream_pin_tensor(m->stream, m->tok_embd);
     rv_stream_pin_tensor(m->stream, m->out_norm);
@@ -795,6 +823,12 @@ int rv_model_load(rv_model **out, const rv_model_cfg *cfg) {
 void rv_model_free(rv_model *m) {
     if (!m)
         return;
+#ifdef RV_HAVE_VK
+    if (m->vk_scratch)
+        rv_aligned_free(m->vk_scratch);
+    if (m->vk)
+        rv_vk_destroy(m->vk);
+#endif
     if (m->pool) {
         rv_pool_destroy(m->pool);
         g_rv_pool = NULL;
