@@ -1,90 +1,89 @@
 # Rivulet — Project Status
 
-Honest, verification-based status. Last updated: Phase 1 complete + Phase 1.1 in progress.
-"Working" below means: I ran it and confirmed the result, not "it should work".
+Honest, verification-based status. Last updated: after Phase 1.1 (top-k,
+chat mode, batched ingest, K-quant verification).
+"Working" means: I ran it and confirmed the result against llama.cpp
+(b12816) as the oracle, not "it should work".
 
 ## Implemented (code exists)
 
 - `src/rv_gguf.c` — GGUF v1–v3 container parser (metadata KV, tensor table,
   alignment-correct absolute data offsets)
 - `src/rv_quants.c` — dequant + quantized matvec kernels: F32, F16, BF16,
-  Q8_0, Q4_0, Q4_1, Q5_0, Q5_1 (AVX2 fast paths for Q8_0/Q4_0-class dots),
+  Q8_0, Q4_0, Q4_1, Q5_0, Q5_1 (AVX2 fast paths for the 32-elem-block dots),
   Q2_K–Q6_K (scalar dequant-then-dot)
 - `src/rv_tokenizer.c` — byte-level GPT-2 BPE with hand-rolled Qwen2
   pretokenizer, unicode category tables (`src/rv_unicode_data.h`, generated
   by `tools/gen_unicode.py`), merge table with ranks, decode with byte
-  de-mapping
-- `src/rv_model.c` — dense qwen2/llama-class forward pass: RMSNorm, GQA
-  attention, NEOX RoPE, SwiGLU FFN, F32 KV cache in system RAM, greedy and
-  temperature/top-p sampling
+  de-mapping, and a special-token pre-scan (`rv_tokenizer_encode_ex`,
+  token types 2/3/4, longest-match first)
+- `src/rv_model.c` — dense qwen2/llama-class forward: RMSNorm, GQA
+  attention, NEOX RoPE, SwiGLU FFN, F32 KV cache in system RAM;
+  single-token forward + batched forward (prompt ingest); greedy,
+  temperature, top-k and top-p sampling
 - `src/rv_stream.c` — whole-file mmap; per-layer `madvise(WILLNEED)` pin /
   `MADV_DONTNEED` unpin; LRU ring of resident layers
-- `src/rv_pool.c` — pthread worker pool (generation counter design)
-- `src/rivulet.c` — CLI: `-m -p -n -t -c -r --temp --top-p --perplexity --info`
-- `tests/` — quant kernel tests, GGUF parser test, tokenizer roundtrip test
-- Build: plain `Makefile` (C17, AVX2 flags), no external dependencies
+- `src/rv_pool.c` — pthread worker pool (generation-counter design)
+- `src/rivulet.c` — CLI: `-m -p -n -t -c -r --temp --top-k --top-p --chat
+  --perplexity --info`
+- `tests/` — quant kernels, GGUF parser, tokenizer roundtrip, ChatML
+  special-token ids (oracle-verified)
 
 ## Working (ran and verified)
 
-- **Tokenizer**: 83/83 token IDs identical to llama.cpp `llama-tokenize`
-  (b12816) on a torture test (contractions, CJK, numbers, mixed whitespace,
-  punctuation). Roundtrip encode→decode reproduces input byte-for-byte.
-- **Forward pass numerics**: perplexity 9.4721 vs llama.cpp 9.4910
-  (llama-perplexity oracle) on the same 512-token text,
-  Qwen2.5-0.5B-Instruct Q8_0. The small delta is expected quantization
-  noise (both engines quantize activations to Q8_0; rounding differs).
-- **Generation**: coherent greedy completions, e.g. "The capital of France
-  is" → " located in the center of the country, in the region of Île-de-F..."
-  (model is a raw completion; no chat template — see Partial).
-- **Streaming/RSS bound**: on this 4.1 GB RAM / 2-core machine,
-  `--resident 1` → peak RSS 418 MiB at 7.9 tok/s; fully resident
-  (`--resident 24`) → 765 MiB at 9.5 tok/s. The un-pinned pages drop out of
-  RSS while staying warm in the kernel page cache.
-- **GGUF parser**: tensor count/dims/types/offsets for the Qwen2.5-0.5B
-  Q8_0 file verified against an independent Python parser; absolute
-  offsets byte-verified (this caught the data-start alignment bug).
-- **Quant kernels**: dequant values match Python reference computed from
-  the same on-disk bytes (Q8_0, Q4_0); unit tests green.
+- **Tokenizer**: 83/83 token IDs identical to llama.cpp on a torture test
+  (contractions, CJK, numbers, mixed whitespace, punctuation); roundtrip
+  encode→decode byte-exact; ChatML prompt tokens byte-identical to
+  `llama-tokenize` (special ids `<|im_start|>`/`<|im_end|>` correct).
+- **Forward pass numerics (Q8_0)**: PPL 9.4721 vs llama.cpp 9.4910, same
+  512-token text, Qwen2.5-0.5B-Instruct Q8_0.
+- **Forward pass numerics (K-quants)**: PPL 9.8192 vs llama.cpp 9.7776 on
+  Qwen2.5-0.5B-Instruct Q4_K_M (mixed Q4_K/Q5_0/Q6_K/Q8_0 file), same text.
+- **Chat mode (`--chat`)**: applies the ChatML template with special-token
+  ids; answer "The capital of France is Paris." identical to llama-cli
+  chat on both Q8_0 and Q4_K_M; stops at `<|im_end|>`/eos; deterministic
+  across repeated greedy runs.
+- **Batched prompt ingest**: chunk-of-64 batch forward; PPL and chat output
+  unchanged after batching (numerically identical); 220-token prompt
+  ingest 7.9 → 26.5 tok/s (3.3×) on 2 cores, resident ring = 1.
+- **Streaming/RSS bound**: peak RSS 418 MiB (Q8_0, ring=1) vs 765 MiB fully
+  resident; Q4_K_M peaks at 365 MiB. Un-pinned pages leave RSS but stay
+  warm in the kernel page cache.
+- **GGUF parser**: tensor table verified against an independent Python
+  parser; absolute offsets byte-verified.
+- **Quant kernels**: dequant matches Python reference computed from the
+  same on-disk bytes (Q8_0, Q4_0); K-quant path now also verified
+  end-to-end via the Q4_K_M PPL/generation runs above.
 
 ## Partial / broken
 
-- **`--top-k` flag**: accepted by CLI but IGNORED by the sampler (only
-  greedy / temp / top-p are implemented). Fixing in Phase 1.1.
-- **K-quant matvec (Q2_K–Q6_K)**: implemented via dequant-to-scratch +
-  F32 dot — correct by construction but SLOW (no direct int8 kernels, no
-  AVX2). Only dequant paths unit-tested; NOT yet verified end-to-end
-  against llama.cpp on a K-quant model file.
-- **Prompt processing**: evaluates the prompt one token at a time, so the
-  layer ring re-pins every layer per token (slow prompt ingest; generation
-  itself is fine). Batching planned in Phase 1.1.
-- **Tied-embedding models**: rejected at load with an error (untied output
-  head required). Most large models are untied, but llama-class 1B/3B ties.
-- **Chat**: no chat-template support at all; raw completion mode only.
-  Qwen instruct models produce far better output with their ChatML
-  template applied.
+- **K-quant matvec speed**: Q4_K/Q5_K/Q6_K/Q2_K/Q3_K go through
+  dequant-to-scratch + F32 dot (correct but slow: ~3.2 tok/s vs 8+ for
+  Q8_0). Direct int8 kernels / Vulkan are the fix (Phase 2).
+- **Tied-embedding models**: rejected at load (untied output head
+  required). Affects llama-class 1B/3B tied models.
+- **Chat**: ChatML (qwen family) only. No jinja/template reading from the
+  GGUF; other families (llama `<|start_header_id|>` etc.) unsupported.
+- **Context shift / eviction**: inference fails when pos ≥ max_ctx rather
+  than sliding/evicting. KV cache is F32 only.
 
 ## Not started / planned
 
-- Vulkan compute backend (Phase 2): compute shaders for matvec/attention,
-  device-memory staging ring overlapping CPU compute. No code yet.
+- Vulkan compute backend (Phase 2): compute-shader matvec, device-memory
+  staging ring overlapping CPU compute. CUDA explicitly not planned.
 - MoE architectures — expert streaming, resident routers (Phase 3)
-- Big-model targets (GLM / DeepSeek / Kimi-class) — depend on Phase 3
-- Tied-embedding logits path
-- Quantized KV cache; context-length > RAM scenarios (page-able cache)
-- Server / interactive REPL mode
-- CMake build (plain Makefile only)
+- Big-model targets (GLM / DeepSeek / Kimi-class) — Phase 3
+- Tied-embedding logits path; quantized KV cache; paged KV
+- Server / interactive REPL mode; CMake build
 
 ## Known bugs
 
-- None known open in what's marked Working. (Four bugs were found and
-  fixed during bring-up: GGUF data-start alignment; NEOX RoPE split-half
-  pairing; space-prefix in pretokenizer branch 2; thread-pool initial
-  dispatch deadlock.)
+- None known open in the paths marked Working above.
 
-## Next steps (Phase 1.1)
+## Next steps
 
-1. Real top-k sampling (currently ignored)
-2. ChatML chat mode (`--chat`) for qwen instruct models
-3. Batched prompt evaluation to amortize layer pinning
-4. End-to-end K-quant verification vs llama.cpp (Q4_K_M file)
-5. Then Phase 2: Vulkan
+1. Phase 2: Vulkan backend (vendor Khronos headers, compute shaders,
+   staging ring) — also the fix for K-quant speed
+2. Llama-family chat template support
+3. Context shift for long conversations
+4. Phase 3: MoE expert streaming
