@@ -38,6 +38,12 @@ struct rv_model {
     int32_t *ring;              /* layer ids currently pinned, LRU order */
     uint32_t ring_n;
 
+    /* batch (prompt ingest) buffers */
+    uint64_t bat_cap;
+    float *bat_x, *bat_xb, *bat_q, *bat_k, *bat_v;
+    uint64_t bat_ffn_cap;
+    float *bat_g, *bat_u;
+
     /* scratch for matvec x quant */
     uint64_t scratch_elems;
     float *scratch;
@@ -411,6 +417,189 @@ const float *rv_model_forward(rv_model *m, int32_t token, uint64_t pos) {
     return m->logits;
 }
 
+/* --- batched forward (prompt ingest) ----------------------------------- */
+
+/* matvec for one weight against T inputs: out[t] = W @ x_t.
+ * The weight stays hot in cache across the T matvecs. */
+static void proj_matvec_T(rv_model *m, const rv_tensor_info *w, const rv_tensor_info *bias,
+                          const float *xT, float *yT, uint64_t T) {
+    uint64_t rows = w->dim[1], cols = w->dim[0];
+    if (w->n_dims > 2) {
+        rows = 1;
+        for (uint32_t d = 1; d < w->n_dims; d++)
+            rows *= w->dim[d];
+    }
+    const void *data = rv_stream_tensor_data(m->stream, w);
+    int nth = m->pool ? rv_pool_nthreads(m->pool) : 1;
+    for (uint64_t t = 0; t < T; t++)
+        rv_matvec_quant(w->type, data, rows, cols, xT + t * cols, yT + t * rows, nth);
+    if (bias) {
+        const float *b = rv_stream_tensor_data(m->stream, bias);
+        for (uint64_t t = 0; t < T; t++)
+            for (uint64_t i = 0; i < rows; i++)
+                yT[t * rows + i] += b[i];
+    }
+}
+
+const float *rv_model_forward_batch(rv_model *m, const int32_t *tokens,
+                                    uint64_t T, uint64_t pos0) {
+    const rv_hparams *hp = &m->hp;
+    const uint32_t hd = hp->head_dim;
+    const uint32_t nq = hp->n_heads, nkv = hp->n_kv_heads;
+    const uint64_t H = hp->hidden;
+    if (T == 0)
+        return NULL;
+    if (pos0 + T > hp->max_ctx) {
+        RV_ERROR("batch overflows context (%llu + %llu > %u)",
+                 (unsigned long long)pos0, (unsigned long long)T, hp->max_ctx);
+        return NULL;
+    }
+
+    /* batch buffers */
+    if (m->bat_cap < T) {
+        rv_aligned_free(m->bat_x);
+        rv_aligned_free(m->bat_xb);
+        rv_aligned_free(m->bat_q);
+        rv_aligned_free(m->bat_k);
+        rv_aligned_free(m->bat_v);
+        m->bat_cap = T * 2;
+        m->bat_x  = rv_aligned_alloc(64, m->bat_cap * H * sizeof(float));
+        m->bat_xb = rv_aligned_alloc(64, m->bat_cap * H * sizeof(float));
+        m->bat_q  = rv_aligned_alloc(64, m->bat_cap * nq * hd * sizeof(float));
+        m->bat_k  = rv_aligned_alloc(64, m->bat_cap * nkv * hd * sizeof(float));
+        m->bat_v  = rv_aligned_alloc(64, m->bat_cap * nkv * hd * sizeof(float));
+    }
+
+    /* embeddings for all T tokens */
+    {
+        const rv_tensor_info *te = m->tok_embd;
+        const void *base = rv_stream_tensor_data(m->stream, te);
+        for (uint64_t t = 0; t < T; t++) {
+            float *dst = m->bat_x + t * H;
+            if (te->type == RV_TENSOR_F32) {
+                memcpy(dst, (const float *)base + (uint64_t)tokens[t] * H, H * sizeof(float));
+            } else {
+                uint64_t bs, bb;
+                rv_quant_shape(te->type, &bs, &bb);
+                uint64_t start = (uint64_t)tokens[t] * H;
+                uint64_t blk0 = start / bs;
+                uint64_t nblk = (H + bs - 1) / bs + 1;
+                float tmp[1024];
+                uint64_t deq_elems = nblk * bs;
+                if (deq_elems > 1024)
+                    deq_elems = 1024;
+                rv_dequant_row(te->type, (const char *)base + blk0 * bb, tmp, deq_elems);
+                memcpy(dst, tmp + (start % bs), H * sizeof(float));
+            }
+        }
+    }
+
+    for (uint32_t l = 0; l < hp->n_layers; l++) {
+        const rv_layer_tensors *lt = layer_resident(m, l);
+
+        /* attention norm (per token) */
+        for (uint64_t t = 0; t < T; t++)
+            rms_norm(m->bat_x + t * H, rv_stream_tensor_data(m->stream, lt->attn_norm),
+                     m->bat_xb + t * H, H, hp->rms_eps);
+
+        /* qkv for all tokens */
+        proj_matvec_T(m, lt->attn_q, lt->attn_q_bias, m->bat_xb, m->bat_q, T);
+        proj_matvec_T(m, lt->attn_k, lt->attn_k_bias, m->bat_xb, m->bat_k, T);
+        proj_matvec_T(m, lt->attn_v, lt->attn_v_bias, m->bat_xb, m->bat_v, T);
+
+        /* rope + kv store */
+        for (uint64_t t = 0; t < T; t++) {
+            uint64_t pos = pos0 + t;
+            for (uint32_t h = 0; h < nq; h++)
+                rope_neox(m->bat_q + t * nq * hd + h * hd, hd, pos, hp->rope_base);
+            for (uint32_t h = 0; h < nkv; h++)
+                rope_neox(m->bat_k + t * nkv * hd + h * hd, hd, pos, hp->rope_base);
+            float *kb = m->kv_k + l * m->kv_layer_stride_k + pos * nkv * hd;
+            float *vb = m->kv_v + l * m->kv_layer_stride_v + pos * nkv * hd;
+            memcpy(kb, m->bat_k + t * nkv * hd, nkv * hd * sizeof(float));
+            memcpy(vb, m->bat_v + t * nkv * hd, nkv * hd * sizeof(float));
+        }
+
+        /* causal attention: query at pos0+t attends [0, pos0+t] */
+        for (uint64_t t = 0; t < T; t++) {
+            uint64_t pos = pos0 + t;
+            float *q_t = m->bat_q + t * nq * hd; /* outputs reuse q buffer */
+            for (uint32_t h = 0; h < nq; h++) {
+                uint32_t kvh = h / (nq / nkv);
+                const float *qh = m->bat_q + t * nq * hd + h * hd;
+                float *att = m->att + (uint64_t)h * (pos + 1);
+                for (uint64_t tt = 0; tt <= pos; tt++) {
+                    const float *k = m->kv_k + l * m->kv_layer_stride_k +
+                                     tt * nkv * hd + (uint64_t)kvh * hd;
+                    float s = 0;
+                    for (uint32_t d = 0; d < hd; d++)
+                        s += qh[d] * k[d];
+                    att[tt] = s / sqrtf((float)hd);
+                }
+                softmax(att, pos + 1);
+                float *o = q_t + h * hd;
+                for (uint32_t d = 0; d < hd; d++)
+                    o[d] = 0;
+                for (uint64_t tt = 0; tt <= pos; tt++) {
+                    const float *v = m->kv_v + l * m->kv_layer_stride_v +
+                                     tt * nkv * hd + (uint64_t)kvh * hd;
+                    float w = att[tt];
+                    for (uint32_t d = 0; d < hd; d++)
+                        o[d] += w * v[d];
+                }
+            }
+        }
+
+        /* o proj + residual */
+        proj_matvec_T(m, lt->attn_o, NULL, m->bat_q, m->bat_xb, T);
+        for (uint64_t t = 0; t < T; t++)
+            for (uint64_t i = 0; i < H; i++)
+                m->bat_x[t * H + i] += m->bat_xb[t * H + i];
+
+        /* ffn */
+        if (m->bat_ffn_cap < T) {
+            rv_aligned_free(m->bat_g);
+            rv_aligned_free(m->bat_u);
+            m->bat_ffn_cap = T * 2;
+            m->bat_g = rv_aligned_alloc(64, m->bat_ffn_cap * hp->ffn * sizeof(float));
+            m->bat_u = rv_aligned_alloc(64, m->bat_ffn_cap * hp->ffn * sizeof(float));
+        }
+        for (uint64_t t = 0; t < T; t++)
+            rms_norm(m->bat_x + t * H, rv_stream_tensor_data(m->stream, lt->ffn_norm),
+                     m->bat_xb + t * H, H, hp->rms_eps);
+        proj_matvec_T(m, lt->ffn_gate, NULL, m->bat_xb, m->bat_g, T);
+        proj_matvec_T(m, lt->ffn_up, NULL, m->bat_xb, m->bat_u, T);
+        for (uint64_t t = 0; t < T; t++) {
+            float *g = m->bat_g + t * hp->ffn;
+            float *u = m->bat_u + t * hp->ffn;
+            for (uint64_t i = 0; i < hp->ffn; i++) {
+                float gg = g[i];
+                gg = gg * (1.0f / (1.0f + expf(-gg)));
+                u[i] = gg * u[i];
+            }
+        }
+        proj_matvec_T(m, lt->ffn_down, NULL, m->bat_u, m->bat_xb, T);
+        for (uint64_t t = 0; t < T; t++)
+            for (uint64_t i = 0; i < H; i++)
+                m->bat_x[t * H + i] += m->bat_xb[t * H + i];
+    }
+
+    /* final norm for last token + logits */
+    rms_norm(m->bat_x + (T - 1) * H, rv_stream_tensor_data(m->stream, m->out_norm),
+             m->xb, H, hp->rms_eps);
+    const rv_tensor_info *ow = m->out_w;
+    if (ow == m->tok_embd) {
+        RV_ERROR("tied embeddings not supported in phase 1");
+        return NULL;
+    }
+    {
+        const void *data = rv_stream_tensor_data(m->stream, ow);
+        rv_matvec_quant(ow->type, data, hp->vocab, hp->hidden, m->xb, m->logits,
+                        m->pool ? rv_pool_nthreads(m->pool) : 1);
+    }
+    return m->logits;
+}
+
 /* --- sampling --------------------------------------------------------------- */
 
 static uint64_t xorshift64(uint64_t *s) {
@@ -584,6 +773,10 @@ int rv_model_load(rv_model **out, const rv_model_cfg *cfg) {
         m->resident_layers = hp->n_layers;
     m->ring = rv_calloc(hp->n_layers, sizeof(int32_t));
     m->ring_n = 0;
+    m->bat_cap = 0;
+    m->bat_ffn_cap = 0;
+    m->bat_x = m->bat_xb = m->bat_q = m->bat_k = m->bat_v = NULL;
+    m->bat_g = m->bat_u = NULL;
 
     /* pin persistent tensors: embeddings + norms + output */
     rv_stream_pin_tensor(m->stream, m->tok_embd);
@@ -620,6 +813,13 @@ void rv_model_free(rv_model *m) {
     rv_aligned_free(m->logits);
     rv_aligned_free(m->kv_k);
     rv_aligned_free(m->kv_v);
+    rv_aligned_free(m->bat_x);
+    rv_aligned_free(m->bat_xb);
+    rv_aligned_free(m->bat_q);
+    rv_aligned_free(m->bat_k);
+    rv_aligned_free(m->bat_v);
+    rv_aligned_free(m->bat_g);
+    rv_aligned_free(m->bat_u);
     free(m->ring);
     free(m->layers);
     free(m);

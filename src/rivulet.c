@@ -211,8 +211,22 @@ int main(int argc, char **argv) {
     }
 
     uint64_t pos = 0;
-    for (uint64_t i = 0; i < n_ids; i++) {
-        rv_model_forward(m, ids[i], pos++);
+    {
+        /* batched prompt ingest: pins each layer once per chunk instead of
+         * once per token; chunks of 64 bound batch memory */
+        const uint64_t CHUNK = 64;
+        uint64_t i = 0;
+        while (i < n_ids) {
+            uint64_t t = n_ids - i < CHUNK ? n_ids - i : CHUNK;
+            if (!rv_model_forward_batch(m, ids + i, t, pos)) {
+                RV_ERROR("batch forward failed");
+                return 1;
+            }
+            pos += t;
+            i += t;
+        }
+        if (n_ids == 0)
+            pos = 0;
     }
 
     /* generate */

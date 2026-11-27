@@ -58,6 +58,15 @@ void rv_model_free(rv_model *m);
 /* forward one token; returns logits pointer (vocab floats, valid until next call) */
 const float *rv_model_forward(rv_model *m, int32_t token, uint64_t pos);
 
+/* forward a batch of T tokens (prompt ingest). Runs the layer loop once
+ * per layer over all T tokens (matvec rows shared across the batch), so
+ * the streaming ring pins each layer once instead of once per token.
+ * Writes logits for the LAST token only into the model's logits buffer
+ * (returned); returns NULL on error. Positions are pos0..pos0+T-1,
+ * attention causal within the batch + over cached positions < pos0. */
+const float *rv_model_forward_batch(rv_model *m, const int32_t *tokens,
+                                    uint64_t T, uint64_t pos0);
+
 /* convenience: greedy + temperature/top-k/top-p sampling */
 int32_t rv_model_sample(rv_model *m, float temp, int top_k, float top_p, uint64_t rng);
 
