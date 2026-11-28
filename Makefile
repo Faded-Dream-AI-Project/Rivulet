@@ -61,16 +61,16 @@ build/test_vk: tests/test_vk.c $(SRC) $(VK_SRC) src/rv_vk_spv.h | build
 	$(CC) $(CFLAGS) $(VK_CFLAGS) -o $@ tests/test_vk.c $(SRC) $(VK_SRC) $(LDFLAGS) $(VK_LIBS)
 
 build/test_quants: tests/test_quants.c $(SRC) $(VK_SRC) | build
-	$(CC) $(CFLAGS) $(VK_CFLAGS) -o $@ tests/test_quants.c $(SRC) $(VK_SRC) $(LDFLAGS)
+	$(CC) $(CFLAGS) $(VK_CFLAGS) -o $@ tests/test_quants.c $(SRC) $(VK_SRC) $(LDFLAGS) $(VK_LIBS)
 
 build/test_gguf: tests/test_gguf.c $(SRC) $(VK_SRC) | build
-	$(CC) $(CFLAGS) $(VK_CFLAGS) -o $@ tests/test_gguf.c $(SRC) $(VK_SRC) $(LDFLAGS)
+	$(CC) $(CFLAGS) $(VK_CFLAGS) -o $@ tests/test_gguf.c $(SRC) $(VK_SRC) $(LDFLAGS) $(VK_LIBS)
 
 build/test_tokenizer: tests/test_tokenizer.c $(SRC) $(VK_SRC) | build
-	$(CC) $(CFLAGS) $(VK_CFLAGS) -o $@ tests/test_tokenizer.c $(SRC) $(VK_SRC) $(LDFLAGS)
+	$(CC) $(CFLAGS) $(VK_CFLAGS) -o $@ tests/test_tokenizer.c $(SRC) $(VK_SRC) $(LDFLAGS) $(VK_LIBS)
 
 build/test_special: tests/test_special.c $(SRC) $(VK_SRC) | build
-	$(CC) $(CFLAGS) $(VK_CFLAGS) -o $@ tests/test_special.c $(SRC) $(VK_SRC) $(LDFLAGS)
+	$(CC) $(CFLAGS) $(VK_CFLAGS) -o $@ tests/test_special.c $(SRC) $(VK_SRC) $(LDFLAGS) $(VK_LIBS)
 
 test: build/test_quants build/test_gguf build/test_tokenizer build/test_special
 	./build/test_quants

@@ -220,6 +220,7 @@ int main(void) {
             rv_vk_matvec_typed(vk, RV_TENSOR_Q8_0, &one, 1, 32, xx, &oo, 1);
             printf("q8_0 micro: out=%.4f (expect 1.0) d_bits=0x%04x\n",
                    oo, one.d);
+            if (fabs(oo - 1.0f) > 1e-3) fails++;
         }
         free(blocks); free(Wf); free(xq); free(refq); free(outq);
     }
@@ -231,11 +232,13 @@ int main(void) {
         float oo2 = 0;
         int rc = rv_vk_matvec_typed(vk, RV_TENSOR_F16, w2, 1, 2, xx2, &oo2, 1);
         printf("f16 micro: rc=%d out=%.4f (expect 1.5)\n", rc, oo2);
+        if (rc != 0 || fabs(oo2 - 1.5f) > 1e-3) fails++;
         /* f32 micro as control: 1x2 */
         float w3[2] = {1.0f, 0.5f};
         float oo3 = 0;
         rc = rv_vk_matvec_typed(vk, RV_TENSOR_F32, w3, 1, 2, xx2, &oo3, 1);
         printf("f32 micro: rc=%d out=%.4f (expect 1.5)\n", rc, oo3);
+        if (rc != 0 || fabs(oo3 - 1.5f) > 1e-3) fails++;
     }
 
     rv_vk_destroy(vk);

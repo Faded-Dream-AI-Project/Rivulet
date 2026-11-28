@@ -121,17 +121,88 @@ struct rv_vk {
     struct wfree *free_list;
     uint64_t seg_active, seg_bump;       /* bump-allocator cursor */
 
-    /* staging for uploads (host-visible, same memory as wbuf on lvp) */
+    /* host-visible staging buffer for uploading weights into VRAM.
+     * Discrete GPUs expose their real VRAM as DEVICE_LOCAL without
+     * HOST_VISIBLE, so we cannot memcpy straight into a weight segment;
+     * we bounce through this buffer with vkCmdCopyBuffer instead. */
+    VkBuffer stage_buf;
+    VkDeviceMemory stage_mem;
+    void *stage_map;
+    uint64_t stage_cap;
+
     rv_vk_mode mode;
     int verbose;
 
     VkPhysicalDeviceProperties props;
+    VkPhysicalDeviceMemoryProperties memprops;
+    uint64_t align;   /* min storage-buffer offset alignment (>= 4) */
 };
 
-static uint32_t host_visible_memtype(rv_vk *v, uint32_t type_bits);
+/* how a buffer should be placed */
+enum {
+    RV_MEM_DEVICE = 0,  /* prefer real device-local VRAM (weights) */
+    RV_MEM_HOST,        /* must be host-visible; prefer BAR/device-local (x/y) */
+    RV_MEM_STAGING,     /* must be host-visible; prefer system RAM (uploads) */
+};
+
+/* Pick a memory type. The important case: on discrete GPUs the large
+ * DEVICE_LOCAL heap is usually NOT host-visible, while the host-visible
+ * + DEVICE_LOCAL type is a tiny BAR window (256 MiB on Pascal). The old
+ * code always demanded host-visible+device-local and then tried to put
+ * a 1 GiB weight segment in that tiny window, which always failed. */
+static uint32_t pick_memtype(rv_vk *v, uint32_t type_bits, int mode) {
+    VkPhysicalDeviceMemoryProperties *mp = &v->memprops;
+    uint32_t best = UINT32_MAX;
+    int best_score = -1000000;
+    for (uint32_t i = 0; i < mp->memoryTypeCount; i++) {
+        if (!(type_bits & (1u << i)))
+            continue;
+        VkMemoryPropertyFlags f = mp->memoryTypes[i].propertyFlags;
+        int vis = !!(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        int coh = !!(f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        int loc = !!(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        int cached = !!(f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        int score;
+        if (mode == RV_MEM_DEVICE) {
+            /* real VRAM first, and prefer non-host-visible (the big heap) */
+            score = (loc ? 8 : 0) + (vis ? 0 : 4) + (coh ? 1 : 0);
+        } else if (mode == RV_MEM_STAGING) {
+            if (!vis)
+                continue;
+            /* system RAM, not the small BAR window */
+            score = (coh ? 8 : 0) + (loc ? 0 : 4) + (cached ? 1 : 0);
+        } else { /* RV_MEM_HOST: x/y, tiny and read every dispatch */
+            if (!vis)
+                continue;
+            score = (coh ? 8 : 0) + (loc ? 6 : 0) + (cached ? 1 : 0);
+        }
+        if (score > best_score) {
+            best_score = score;
+            best = i;
+        }
+    }
+    return best;
+}
+
+static uint64_t heap_size_for(rv_vk *v, uint32_t memtype) {
+    uint32_t hi = v->memprops.memoryTypes[memtype].heapIndex;
+    if (hi >= v->memprops.memoryHeapCount)
+        return 0;
+    return v->memprops.memoryHeaps[hi].size;
+}
+
+static uint64_t largest_device_local_heap(rv_vk *v) {
+    uint64_t best = 0;
+    for (uint32_t i = 0; i < v->memprops.memoryHeapCount; i++)
+        if ((v->memprops.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
+            v->memprops.memoryHeaps[i].size > best)
+            best = v->memprops.memoryHeaps[i].size;
+    return best;
+}
 
 static int make_buffer(rv_vk *v, uint64_t size, VkBufferUsageFlags usage,
-                       struct buf *out) {
+                       int mode, struct buf *out) {
+    memset(out, 0, sizeof(*out));
     VkBufferCreateInfo ci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = size,
@@ -143,9 +214,11 @@ static int make_buffer(rv_vk *v, uint64_t size, VkBufferUsageFlags usage,
     VkMemoryRequirements mr;
     vkGetBufferMemoryRequirements(v->dev, out->b, &mr);
     uint64_t sz = (mr.size + mr.alignment - 1) & ~(mr.alignment - 1);
-    uint32_t mt = host_visible_memtype(v, mr.memoryTypeBits);
+    uint32_t mt = pick_memtype(v, mr.memoryTypeBits, mode);
     if (mt == UINT32_MAX) {
-        RV_ERROR("vulkan: no host-visible memory type");
+        RV_ERROR("vulkan: no suitable memory type (mode %d)", mode);
+        vkDestroyBuffer(v->dev, out->b, NULL);
+        out->b = VK_NULL_HANDLE;
         return -1;
     }
     VkMemoryAllocateInfo ai = {
@@ -154,31 +227,26 @@ static int make_buffer(rv_vk *v, uint64_t size, VkBufferUsageFlags usage,
         .memoryTypeIndex = mt,
     };
     if (vkAllocateMemory(v->dev, &ai, NULL, &out->m) != VK_SUCCESS) {
-        RV_ERROR("vulkan: allocate %" PRIu64 " bytes failed", sz);
+        RV_ERROR("vulkan: allocate %" PRIu64 " bytes failed (heap %.1f MiB, %s)",
+                 sz, heap_size_for(v, mt) / 1048576.0,
+                 (v->memprops.memoryTypes[mt].propertyFlags &
+                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ? "device-local" : "host");
+        vkDestroyBuffer(v->dev, out->b, NULL);
+        out->b = VK_NULL_HANDLE;
         return -1;
     }
     vkBindBufferMemory(v->dev, out->b, out->m, 0);
-    if (vkMapMemory(v->dev, out->m, 0, sz, 0, &out->map) != VK_SUCCESS)
-        return -1;
+    if (v->memprops.memoryTypes[mt].propertyFlags &
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+        if (vkMapMemory(v->dev, out->m, 0, sz, 0, &out->map) != VK_SUCCESS) {
+            vkFreeMemory(v->dev, out->m, NULL);
+            vkDestroyBuffer(v->dev, out->b, NULL);
+            out->m = VK_NULL_HANDLE;
+            out->b = VK_NULL_HANDLE;
+            return -1;
+        }
+    }
     return 0;
-}
-
-
-static uint32_t host_visible_memtype(rv_vk *v, uint32_t type_bits) {
-    VkPhysicalDeviceMemoryProperties mp;
-    vkGetPhysicalDeviceMemoryProperties(v->pdev, &mp);
-    for (uint32_t i = 0; i < mp.memoryTypeCount; i++)
-        if ((type_bits & (1u << i)) &&
-            (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
-            (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) &&
-            (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
-            return i;
-    for (uint32_t i = 0; i < mp.memoryTypeCount; i++)
-        if ((type_bits & (1u << i)) &&
-            (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
-            (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
-            return i;
-    return UINT32_MAX;
 }
 
 /* --- shaders (generated by scripts/spv_bundle.py) --- */
@@ -309,6 +377,10 @@ rv_vk *rv_vk_create(int verbose) {
     v->pdev = devs[pick];
     free(devs);
     vkGetPhysicalDeviceProperties(v->pdev, &v->props);
+    vkGetPhysicalDeviceMemoryProperties(v->pdev, &v->memprops);
+    v->align = (uint64_t)v->props.limits.minStorageBufferOffsetAlignment;
+    if (v->align < 4)
+        v->align = 4;
 
     v->qfamily = find_compute_qfamily(v->pdev);
     if (v->qfamily == UINT32_MAX) {
@@ -464,6 +536,9 @@ void rv_vk_destroy(rv_vk *vk) {
     if (vk->ybuf) vkDestroyBuffer(vk->dev, vk->ybuf, NULL);
     if (vk->xmem) vkFreeMemory(vk->dev, vk->xmem, NULL);
     if (vk->ymem) vkFreeMemory(vk->dev, vk->ymem, NULL);
+    if (vk->stage_map) vkUnmapMemory(vk->dev, vk->stage_mem);
+    if (vk->stage_buf) vkDestroyBuffer(vk->dev, vk->stage_buf, NULL);
+    if (vk->stage_mem) vkFreeMemory(vk->dev, vk->stage_mem, NULL);
     if (vk->fence) vkDestroyFence(vk->dev, vk->fence, NULL);
     if (vk->pipe_f32) vkDestroyPipeline(vk->dev, vk->pipe_f32, NULL);
     if (vk->pipe_f16) vkDestroyPipeline(vk->dev, vk->pipe_f16, NULL);
@@ -504,21 +579,47 @@ static void lru_push_front(rv_vk *v, struct wentry *e) {
 }
 
 /* ensure at least one segment exists; segments are capped at
- * min(budget, maxStorageBufferRange, 128 MiB .. 1 GiB) so a single
+ * min(budget, maxStorageBufferRange, device-local heap) so a single
  * tensor always fits in one segment (shader addresses within one
  * bound range). Returns 0 ok. */
 static int wseg_init(rv_vk *v) {
     if (v->wseg_n > 0)
         return 0;
+
     uint64_t cap = v->budget;
     if (cap > (uint64_t)v->props.limits.maxStorageBufferRange)
         cap = v->props.limits.maxStorageBufferRange;
     if (cap > (1ull << 30))
         cap = 1ull << 30;
+
+    /* never ask for more than the real VRAM heap; keep headroom for the
+     * driver, x/y buffers and any desktop compositor use. */
+    uint64_t vram = largest_device_local_heap(v);
+    if (vram && v->budget > vram * 9 / 10)
+        v->budget = vram * 9 / 10;
+    if (vram && cap > vram * 9 / 10)
+        cap = vram * 9 / 10;
     if (cap < (16ull << 20))
         cap = 16ull << 20;
-    if (make_buffer(v, cap, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &v->wseg[0]) != 0)
-        return -1;
+
+    /* Allocate real device-local memory (unmapped on discrete GPUs). If
+     * that fails, halve the segment size before giving up; fall back to
+     * host-visible memory only as a last resort (CPU drivers, tiny
+     * integrated GPUs). */
+    uint64_t try_cap = cap;
+    while (try_cap >= (16ull << 20)) {
+        if (make_buffer(v, try_cap, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                        RV_MEM_DEVICE, &v->wseg[0]) == 0) {
+            cap = try_cap;
+            break;
+        }
+        try_cap /= 2;
+    }
+    if (v->wseg[0].b == VK_NULL_HANDLE) {
+        if (make_buffer(v, cap, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                        RV_MEM_HOST, &v->wseg[0]) != 0)
+            return -1;
+    }
     v->wseg_n = 1;
     v->wseg_cap = cap;
     v->wtotal = cap;
@@ -530,7 +631,7 @@ static int wseg_add(rv_vk *v) {
     if (v->wseg_n >= RV_VK_WSEGMENTS)
         return -1;
     if (make_buffer(v, v->wseg_cap, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                    &v->wseg[v->wseg_n]) != 0)
+                    RV_MEM_DEVICE, &v->wseg[v->wseg_n]) != 0)
         return -1;
     v->wseg_n++;
     v->wtotal += v->wseg_cap;
@@ -547,7 +648,8 @@ static int ensure_x(rv_vk *v, uint64_t bytes) {
         v->xmap = NULL;
     }
     struct buf b;
-    if (make_buffer(v, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &b) != 0)
+    if (make_buffer(v, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                    RV_MEM_HOST, &b) != 0)
         return -1;
     v->xbuf = b.b; v->xmem = b.m; v->xmap = b.map; v->xcap = bytes;
     return 0;
@@ -563,9 +665,71 @@ static int ensure_y(rv_vk *v, uint64_t bytes) {
         v->ymap = NULL;
     }
     struct buf b;
-    if (make_buffer(v, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &b) != 0)
+    if (make_buffer(v, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                    RV_MEM_HOST, &b) != 0)
         return -1;
     v->ybuf = b.b; v->ymem = b.m; v->ymap = b.map; v->ycap = bytes;
+    return 0;
+}
+
+/* grow the host-visible staging buffer used to upload weights to VRAM */
+static int ensure_stage(rv_vk *v, uint64_t bytes) {
+    if (v->stage_cap >= bytes)
+        return 0;
+    if (v->stage_map) {
+        vkUnmapMemory(v->dev, v->stage_mem);
+        vkDestroyBuffer(v->dev, v->stage_buf, NULL);
+        vkFreeMemory(v->dev, v->stage_mem, NULL);
+        v->stage_map = NULL;
+        v->stage_buf = VK_NULL_HANDLE;
+        v->stage_mem = VK_NULL_HANDLE;
+    }
+    struct buf b;
+    if (make_buffer(v, bytes,
+                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                    RV_MEM_STAGING, &b) != 0)
+        return -1;
+    v->stage_buf = b.b; v->stage_mem = b.m; v->stage_map = b.map;
+    v->stage_cap = bytes;
+    return 0;
+}
+
+/* copy a weight block into its device span. If the segment is directly
+ * mapped (CPU drivers / integrated GPUs) this is a plain memcpy;
+ * otherwise bounce through staging with a one-shot transfer submit.
+ * `alloc` is `bytes` rounded up to the descriptor offset alignment. */
+static int wcache_upload(rv_vk *v, int seg, uint64_t off,
+                         const void *src, uint64_t bytes, uint64_t alloc) {
+    if (v->wseg[seg].map) {
+        memcpy((char *)v->wseg[seg].map + off, src, bytes);
+        return 0;
+    }
+    if (ensure_stage(v, alloc) != 0)
+        return -1;
+    memcpy(v->stage_map, src, bytes);
+    if (alloc > bytes)
+        memset((char *)v->stage_map + bytes, 0, alloc - bytes);
+
+    VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    vkResetCommandBuffer(v->cmd, 0);
+    VKCHK(vkBeginCommandBuffer(v->cmd, &bi), "begin upload");
+    VkBufferCopy rc = {.srcOffset = 0, .dstOffset = off, .size = alloc};
+    vkCmdCopyBuffer(v->cmd, v->stage_buf, v->wseg[seg].b, 1, &rc);
+    VKCHK(vkEndCommandBuffer(v->cmd), "end upload");
+
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &v->cmd,
+    };
+    VKCHK(vkQueueSubmit(v->queue, 1, &si, v->fence), "submit upload");
+    VKCHK(vkWaitForFences(v->dev, 1, &v->fence, VK_TRUE, UINT64_MAX),
+          "wait upload");
+    vkResetFences(v->dev, 1, &v->fence);
     return 0;
 }
 
@@ -574,8 +738,13 @@ static int ensure_y(rv_vk *v, uint64_t bytes) {
 static int wcache_get(rv_vk *v, const void *host, uint64_t bytes, int type,
                       int *seg_out, uint64_t *off_out) {
     uint64_t hsh = whash(host, bytes);
+    /* Device offsets bound through a storage descriptor must be multiples
+     * of minStorageBufferOffsetAlignment. Q8_0 blocks are 34 bytes, so
+     * without padding the next block would be misaligned and the GPU
+     * would read garbage. Round every allocation up to the alignment. */
+    uint64_t alloc = (bytes + v->align - 1) & ~(v->align - 1);
     for (struct wentry *e = v->lru_head; e; e = e->next)
-        if (e->host == host && e->type == type && e->bytes == bytes &&
+        if (e->host == host && e->type == type && e->bytes == alloc &&
             e->hash == hsh) {
             e->last_use = ++v->lru_clock;
             lru_unlink(v, e);
@@ -589,7 +758,7 @@ static int wcache_get(rv_vk *v, const void *host, uint64_t bytes, int type,
 
     if (wseg_init(v) != 0)
         return -1;
-    if (bytes > v->wseg_cap || bytes > v->budget) {
+    if (alloc > v->wseg_cap || alloc > v->budget) {
         if (v->verbose && v->misses < 8)
             RV_WARN("vulkan: weight block %.1f MiB over segment/budget cap, skipped",
                     bytes / 1048576.0);
@@ -597,7 +766,7 @@ static int wcache_get(rv_vk *v, const void *host, uint64_t bytes, int type,
     }
 
     /* make room: evict from the LRU tail until the entry fits */
-    while (v->used + bytes > v->budget && v->lru_tail) {
+    while (v->used + alloc > v->budget && v->lru_tail) {
         struct wentry *e = v->lru_tail;
         lru_unlink(v, e);
         v->used -= e->bytes;
@@ -615,13 +784,13 @@ static int wcache_get(rv_vk *v, const void *host, uint64_t bytes, int type,
     int seg = -1;
     uint64_t off = UINT64_MAX;
     for (struct wfree **pp = &v->free_list; *pp; pp = &(*pp)->next) {
-        if ((*pp)->bytes >= bytes) {
+        if ((*pp)->bytes >= alloc) {
             seg = (*pp)->seg;
             off = (*pp)->off;
             struct wfree *dead = *pp;
-            if (dead->bytes >= bytes + 256) {   /* split the span */
-                dead->off += bytes;
-                dead->bytes -= bytes;
+            if (dead->bytes >= alloc + v->align) {   /* split the span */
+                dead->off += alloc;
+                dead->bytes -= alloc;
             } else {
                 *pp = dead->next;
                 free(dead);
@@ -633,20 +802,20 @@ static int wcache_get(rv_vk *v, const void *host, uint64_t bytes, int type,
         /* per-segment bump allocator (segments are append-only) */
         uint64_t *bump = &v->seg_bump;
         while (v->seg_active < (uint64_t)v->wseg_n &&
-               (*bump) + bytes > v->wseg_cap) {
+               (*bump) + alloc > v->wseg_cap) {
             /* move to the next segment */
             v->seg_active++;
             (*bump) = 0;
         }
-        if (v->seg_active < (uint64_t)v->wseg_n && (*bump) + bytes <= v->wseg_cap) {
+        if (v->seg_active < (uint64_t)v->wseg_n && (*bump) + alloc <= v->wseg_cap) {
             seg = (int)v->seg_active;
             off = *bump;
-            *bump += bytes;
+            *bump += alloc;
         } else if (wseg_add(v) == 0) {
             seg = v->wseg_n - 1;
             off = 0;
             v->seg_active = (uint64_t)seg;
-            v->seg_bump = bytes;
+            v->seg_bump = alloc;
         } else {
             /* no more segments: evict to fit and retry first-fit */
             while (v->lru_tail) {
@@ -661,13 +830,13 @@ static int wcache_get(rv_vk *v, const void *host, uint64_t bytes, int type,
                 v->free_list = f;
                 free(e);
                 for (struct wfree **pp = &v->free_list; *pp; pp = &(*pp)->next) {
-                    if ((*pp)->bytes >= bytes) {
+                    if ((*pp)->bytes >= alloc) {
                         seg = (*pp)->seg;
                         off = (*pp)->off;
                         struct wfree *dead = *pp;
-                        if (dead->bytes >= bytes + 256) {
-                            dead->off += bytes;
-                            dead->bytes -= bytes;
+                        if (dead->bytes >= alloc + v->align) {
+                            dead->off += alloc;
+                            dead->bytes -= alloc;
                         } else {
                             *pp = dead->next;
                             free(dead);
@@ -685,17 +854,20 @@ static int wcache_get(rv_vk *v, const void *host, uint64_t bytes, int type,
 
     struct wentry *e = calloc(1, sizeof(*e));
     e->host = host;
-    e->bytes = bytes;
+    e->bytes = alloc;
     e->hash = hsh;
     e->seg = seg;
     e->dev_off = off;
     e->type = type;
     e->last_use = ++v->lru_clock;
-    v->used += bytes;
+    if (wcache_upload(v, seg, off, host, bytes, alloc) != 0) {
+        free(e);
+        return -1;
+    }
+    v->used += alloc;
     lru_push_front(v, e);
     v->uploads++;
     v->upload_bytes += bytes;
-    memcpy((char *)v->wseg[seg].map + off, host, bytes);
     *seg_out = seg;
     *off_out = off;
     return 0;
@@ -752,6 +924,7 @@ static int dispatch_range(rv_vk *v, VkPipeline pipe, int wseg, uint64_t woff,
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
+    vkResetCommandBuffer(v->cmd, 0);
     VKCHK(vkBeginCommandBuffer(v->cmd, &bi), "begin");
     vkCmdBindPipeline(v->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vkCmdBindDescriptorSets(v->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, v->playout,
@@ -843,6 +1016,7 @@ int rv_vk_matvec_range_begin(rv_vk *v, int type, const void *W,
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
+    vkResetCommandBuffer(v->cmd, 0);
     VKCHK(vkBeginCommandBuffer(v->cmd, &bi), "begin");
     vkCmdBindPipeline(v->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vkCmdBindDescriptorSets(v->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, v->playout,
