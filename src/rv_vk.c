@@ -1,25 +1,87 @@
-/* rivulet - Vulkan compute backend implementation
+/* rivulet - Vulkan compute backend (phase 2, full version)
  *
- * Weight upload strategy: for each matvec call we copy the weight slice
- * into a big host-visible staging buffer, vkCmdCopyBuffer to a device
- * buffer, dispatch, then read back. On llvmpipe/lavapipe (the CPU
- * "device" used in CI) host-visible == device memory so this is just
- * memcpy; on real GPUs the staging buffer stays mapped and the copy is a
- * DMA. The shader is a flat F32 matvec; one invocation per output row,
- * loop over columns with a strided walk.
+ * Execution modes (set via rv_vk_set_mode / model cfg):
+ *   RV_VK_MODE_OFF    - CPU only, GPU untouched
+ *   RV_VK_MODE_GPU    - all supported matvecs on the GPU
+ *   RV_VK_MODE_HYBRID - each matvec split by rows: GPU does the top
+ *                       slice, CPU threads do the bottom slice
+ *                       concurrently (both at 100%)
+ *
+ * Weight cache: quantized/f16/f32 weight blocks are uploaded to a
+ * device buffer ONCE per (layer) residency and reused for every token
+ * (LLM decode touches the same layers every step, so a small LRU keyed
+ * by host pointer covers the hot set). Byte-budgeted; the LRU evicts
+ * least-recently-used blocks when the budget is exceeded. On
+ * llvmpipe/lavapipe (CPU driver) this collapses to a memcpy once.
+ *
+ * Shaders: one invocation computes one output element for one input
+ * vector (row matvec with in-shader dequant for F16/Q8_0). Push
+ * constants carry cols/row0/row1/nvec so a single pipeline serves full
+ * and row-range dispatches (hybrid split, batch ingest).
  */
 #define VK_USE_PLATFORM_XLIB_KHR 0
 #define VMA_STATIC_VULKAN_FUNCTIONS 0
 #include "rv_vk.h"
+#include "rv_gguf.h"
 #include "rv_log.h"
 
 #include <vulkan/vulkan.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <inttypes.h>
 
-#define RV_VK_WG_SIZE 256
+#define RV_VK_WG_SIZE 64
 
+/* default device weight-cache budget: 3 GiB (tunable via
+ * rv_vk_set_weight_budget or RV_VK_BUDGET_MB). LRU with a cyclic
+ * layer walk degenerates when the budget is under the working set,
+ * so we default generously; the device maxStorageBufferRange caps it. */
+#define RV_VK_DEFAULT_BUDGET (3ull << 30)
+
+struct wentry {
+    const void *host;      /* host pointer of the weight block */
+    uint64_t bytes;
+    int seg;               /* W segment index */
+    uint64_t dev_off;      /* offset within the segment */
+    uint64_t last_use;
+    uint64_t hash;         /* sampled content hash (stale-pointer guard) */
+    int type;              /* RV_TENSOR_* */
+    struct wentry *next, *prev;   /* LRU list, MRU at head */
+};
+
+/* freed device spans available for reuse (first-fit) */
+struct wfree {
+    int seg;
+    uint64_t off, bytes;
+    struct wfree *next;
+};
+
+/* FNV-1a over the first and last 4 KiB of the block - enough to detect
+ * a different matrix allocated at a recycled address. */
+static uint64_t whash(const void *p, uint64_t bytes) {
+    const unsigned char *c = p;
+    uint64_t h = 1469598103934665603ull;
+    uint64_t n = bytes < 4096 ? bytes : 4096;
+    for (uint64_t i = 0; i < n; i++) {
+        h ^= c[i]; h *= 1099511628211ull;
+    }
+    if (bytes > 8192) {
+        c = (const unsigned char *)p + (bytes - 4096);
+        for (uint64_t i = 0; i < 4096; i++) {
+            h ^= c[i]; h *= 1099511628211ull;
+        }
+    }
+    return h;
+}
+
+#define RV_VK_WSEGMENTS 16
+
+struct buf {
+    VkBuffer b;
+    VkDeviceMemory m;
+    void *map;
+};
 struct rv_vk {
     VkInstance inst;
     VkPhysicalDevice pdev;
@@ -28,112 +90,45 @@ struct rv_vk {
     uint32_t qfamily;
     VkCommandPool pool;
     VkCommandBuffer cmd;
-    VkShaderModule shader;
-    VkPipelineLayout playout;
-    VkPipeline pipeline;
     VkFence fence;
+
+    /* one pipeline per weight type */
+    VkPipeline pipe_f32, pipe_f16, pipe_q8_0;
+    VkPipelineLayout playout;
     VkDescriptorSetLayout dsl;
     VkDescriptorPool dpool;
     VkDescriptorSet ds;
 
-    /* buffers: weights (W), input (x), output (y). W/x are src-side
-     * host-visible; y is dst host-visible. We allocate them lazily and
-     * grow to fit. */
-    VkBuffer wbuf, xbuf, ybuf;
-    VkDeviceMemory wmem, xmem, ymem;
-    void *wmap, *xmap, *ymap;
-    uint64_t wcap, xcap, ycap;
+    /* big device buffers: W is split into segments (devices cap a
+     * single storage buffer range, e.g. llvmpipe 128 MiB) */
+    struct buf wseg[RV_VK_WSEGMENTS];
+    int wseg_n;                /* active segments */
+    uint64_t wseg_cap;         /* per-segment capacity (bytes) */
+    uint64_t wtotal;           /* total cached bytes capacity */
+    VkBuffer xbuf, ybuf;
+    VkDeviceMemory xmem, ymem;
+    void *xmap, *ymap;
+    uint64_t xcap, ycap;
+
+    /* weight cache */
+    struct wentry *lru_head, *lru_tail;  /* MRU .. LRU */
+    uint64_t lru_clock;
+    uint64_t budget;                     /* max bytes on device */
+    uint64_t used;                       /* current bytes */
+    uint64_t highwater;                  /* device offset bump allocator */
+    uint64_t uploads, upload_bytes;      /* stats */
+    uint64_t hits, misses;
+    struct wfree *free_list;
+    uint64_t seg_active, seg_bump;       /* bump-allocator cursor */
+
+    /* staging for uploads (host-visible, same memory as wbuf on lvp) */
+    rv_vk_mode mode;
+    int verbose;
 
     VkPhysicalDeviceProperties props;
-    int verbose;
 };
 
-/* --- shader: GLSL matvec, compiled at build time to a SPIR-V array
- * (glslc). Embedded so the binary is self-contained. --- */
-#include "rv_vk_spv.h"
-
-static const char *vk_err_str(VkResult r) {
-    switch (r) {
-    case VK_SUCCESS: return "success";
-    case VK_ERROR_OUT_OF_HOST_MEMORY: return "out of host memory";
-    case VK_ERROR_OUT_OF_DEVICE_MEMORY: return "out of device memory";
-    case VK_ERROR_INITIALIZATION_FAILED: return "initialization failed";
-    case VK_ERROR_DEVICE_LOST: return "device lost";
-    case VK_ERROR_MEMORY_MAP_FAILED: return "memory map failed";
-    case VK_ERROR_EXTENSION_NOT_PRESENT: return "extension not present";
-    case VK_ERROR_FEATURE_NOT_PRESENT: return "feature not present";
-    case VK_ERROR_TOO_MANY_OBJECTS: return "too many objects";
-    case VK_ERROR_OUT_OF_DATE_KHR: return "out of date";
-    case VK_SUBOPTIMAL_KHR: return "suboptimal";
-    case VK_ERROR_FORMAT_NOT_SUPPORTED: return "format not supported";
-    default: return "unknown vulkan error";
-    }
-}
-
-/* for functions returning int */
-#define VKCHK(x, what)                                                     \
-    do {                                                                   \
-        VkResult _r = (x);                                                 \
-        if (_r != VK_SUCCESS) {                                            \
-            RV_ERROR("vulkan: %s: %s", (what), vk_err_str(_r));            \
-            return -1;                                                     \
-        }                                                                  \
-    } while (0)
-
-/* for rv_vk_create, which returns rv_vk* and has a fail: label */
-#define VKCHK_GOTO(x, what)                                                \
-    do {                                                                   \
-        VkResult _r = (x);                                                 \
-        if (_r != VK_SUCCESS) {                                            \
-            RV_ERROR("vulkan: %s: %s", (what), vk_err_str(_r));            \
-            goto fail;                                                     \
-        }                                                                  \
-    } while (0)
-
-static uint32_t find_compute_qfamily(VkPhysicalDevice pdev) {
-    uint32_t n = 0;
-    vkGetPhysicalDeviceQueueFamilyProperties(pdev, &n, NULL);
-    VkQueueFamilyProperties *props = malloc(n * sizeof(*props));
-    vkGetPhysicalDeviceQueueFamilyProperties(pdev, &n, props);
-    uint32_t pick = UINT32_MAX;
-    for (uint32_t i = 0; i < n; i++)
-        if (props[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
-            /* prefer queues without graphics (dedicated compute) */
-            if (!(props[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
-                pick = i;
-                break;
-            }
-            if (pick == UINT32_MAX)
-                pick = i;
-        }
-    free(props);
-    return pick;
-}
-
-static uint32_t host_visible_memtype(rv_vk *v, uint32_t type_bits) {
-    VkPhysicalDeviceMemoryProperties mp;
-    vkGetPhysicalDeviceMemoryProperties(v->pdev, &mp);
-    /* prefer HOST_VISIBLE|HOST_COHERENT|DEVICE_LOCAL (iGPU / llvmpipe) */
-    for (uint32_t i = 0; i < mp.memoryTypeCount; i++)
-        if ((type_bits & (1u << i)) &&
-            (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
-            (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) &&
-            (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
-            return i;
-    /* else first host-visible coherent */
-    for (uint32_t i = 0; i < mp.memoryTypeCount; i++)
-        if ((type_bits & (1u << i)) &&
-            (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
-            (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
-            return i;
-    return UINT32_MAX;
-}
-
-struct buf {
-    VkBuffer b;
-    VkDeviceMemory m;
-    void *map;
-};
+static uint32_t host_visible_memtype(rv_vk *v, uint32_t type_bits);
 
 static int make_buffer(rv_vk *v, uint64_t size, VkBufferUsageFlags usage,
                        struct buf *out) {
@@ -147,7 +142,6 @@ static int make_buffer(rv_vk *v, uint64_t size, VkBufferUsageFlags usage,
         return -1;
     VkMemoryRequirements mr;
     vkGetBufferMemoryRequirements(v->dev, out->b, &mr);
-    /* llvmpipe can report max 1/4 of "device" memory; align up */
     uint64_t sz = (mr.size + mr.alignment - 1) & ~(mr.alignment - 1);
     uint32_t mt = host_visible_memtype(v, mr.memoryTypeBits);
     if (mt == UINT32_MAX) {
@@ -169,9 +163,116 @@ static int make_buffer(rv_vk *v, uint64_t size, VkBufferUsageFlags usage,
     return 0;
 }
 
+
+static uint32_t host_visible_memtype(rv_vk *v, uint32_t type_bits) {
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(v->pdev, &mp);
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++)
+        if ((type_bits & (1u << i)) &&
+            (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+            (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) &&
+            (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+            return i;
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++)
+        if ((type_bits & (1u << i)) &&
+            (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+            (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+            return i;
+    return UINT32_MAX;
+}
+
+/* --- shaders (generated by scripts/spv_bundle.py) --- */
+#include "rv_vk_spv.h"
+
+static const char *vk_err_str(VkResult r) {
+    switch (r) {
+    case VK_SUCCESS: return "success";
+    case VK_ERROR_OUT_OF_HOST_MEMORY: return "out of host memory";
+    case VK_ERROR_OUT_OF_DEVICE_MEMORY: return "out of device memory";
+    case VK_ERROR_INITIALIZATION_FAILED: return "initialization failed";
+    case VK_ERROR_DEVICE_LOST: return "device lost";
+    case VK_ERROR_MEMORY_MAP_FAILED: return "memory map failed";
+    case VK_ERROR_EXTENSION_NOT_PRESENT: return "extension not present";
+    case VK_ERROR_FEATURE_NOT_PRESENT: return "feature not present";
+    case VK_ERROR_TOO_MANY_OBJECTS: return "too many objects";
+    default: return "unknown vulkan error";
+    }
+}
+
+#define VKCHK(x, what)                                                     \
+    do {                                                                   \
+        VkResult _r = (x);                                                 \
+        if (_r != VK_SUCCESS) {                                            \
+            RV_ERROR("vulkan: %s: %s", (what), vk_err_str(_r));            \
+            return -1;                                                     \
+        }                                                                  \
+    } while (0)
+
+#define VKCHK_GOTO(x, what)                                                \
+    do {                                                                   \
+        VkResult _r = (x);                                                 \
+        if (_r != VK_SUCCESS) {                                            \
+            RV_ERROR("vulkan: %s: %s", (what), vk_err_str(_r));            \
+            goto fail;                                                     \
+        }                                                                  \
+    } while (0)
+
+static uint32_t find_compute_qfamily(VkPhysicalDevice pdev) {
+    uint32_t n = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(pdev, &n, NULL);
+    VkQueueFamilyProperties *props = malloc(n * sizeof(*props));
+    vkGetPhysicalDeviceQueueFamilyProperties(pdev, &n, props);
+    uint32_t pick = UINT32_MAX;
+    for (uint32_t i = 0; i < n; i++)
+        if (props[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
+            if (!(props[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+                pick = i;
+                break;
+            }
+            if (pick == UINT32_MAX)
+                pick = i;
+        }
+    free(props);
+    return pick;
+}
+
+
+
+static int make_pipeline(rv_vk *v, const uint32_t *spv, uint32_t spv_len,
+                         VkPipeline *out) {
+    VkShaderModule sm;
+    VkShaderModuleCreateInfo sci = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = spv_len,
+        .pCode = spv,
+    };
+    VKCHK(vkCreateShaderModule(v->dev, &sci, NULL, &sm), "shader module");
+    VkComputePipelineCreateInfo cpci = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+            .module = sm,
+            .pName = "main",
+        },
+        .layout = v->playout,
+    };
+    VkResult r = vkCreateComputePipelines(v->dev, VK_NULL_HANDLE, 1, &cpci, NULL, out);
+    vkDestroyShaderModule(v->dev, sm, NULL);
+    VKCHK(r, "compute pipeline");
+    return 0;
+}
+
 rv_vk *rv_vk_create(int verbose) {
     rv_vk *v = calloc(1, sizeof(*v));
     v->verbose = verbose;
+    v->budget = RV_VK_DEFAULT_BUDGET;
+    {
+        const char *e = getenv("RV_VK_BUDGET_MB");
+        if (e)
+            v->budget = (uint64_t)atoll(e) << 20;
+    }
+    v->mode = RV_VK_MODE_GPU;
 
     VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -196,7 +297,6 @@ rv_vk *rv_vk_create(int verbose) {
     }
     VkPhysicalDevice *devs = malloc(np * sizeof(*devs));
     vkEnumeratePhysicalDevices(v->inst, &np, devs);
-    /* prefer a non-CPU device if any, else llvmpipe */
     uint32_t pick = 0;
     for (uint32_t i = 0; i < np; i++) {
         VkPhysicalDeviceProperties p;
@@ -246,18 +346,7 @@ rv_vk *rv_vk_create(int verbose) {
     };
     VKCHK_GOTO(vkAllocateCommandBuffers(v->dev, &cai, &v->cmd), "alloc cmdbuf");
 
-    VkShaderModuleCreateInfo sci = {
-        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        .codeSize = rv_vk_matvec_spv_len,
-        .pCode = rv_vk_matvec_spv,
-    };    VKCHK_GOTO(vkCreateShaderModule(v->dev, &sci, NULL, &v->shader), "shader module");
-
-    /* pipeline: no descriptors; weights/x/y bound via push constants of
-     * buffer device addresses (VK_KHR_buffer_device_address style is
-     * 1.2 core; but llvmpipe 1.4 supports it - use physical storage
-     * buffers via bufferAddress extension-free path: SPIR-V
-     * PhysicalStorageBuffer requires the feature; simpler: use storage
-     * buffers with a descriptor set). */
+    /* one descriptor set layout shared by all pipelines: W, x, y */
     VkDescriptorSetLayoutBinding binds[3] = {
         {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
         {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
@@ -268,39 +357,31 @@ rv_vk *rv_vk_create(int verbose) {
         .bindingCount = 3,
         .pBindings = binds,
     };
-    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
-    VKCHK_GOTO(vkCreateDescriptorSetLayout(v->dev, &dslci, NULL, &dsl), "dsl");
+    VKCHK_GOTO(vkCreateDescriptorSetLayout(v->dev, &dslci, NULL, &v->dsl), "dsl");
     static const VkPushConstantRange pcr = {
         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
         .offset = 0,
-        .size = 12, /* rows, cols, n (3 x u32) */
+        .size = 16, /* cols, row0, row1, nvec */
     };
     VkPipelineLayoutCreateInfo plci = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = 1,
-        .pSetLayouts = &dsl,
+        .pSetLayouts = &v->dsl,
         .pushConstantRangeCount = 1,
         .pPushConstantRanges = &pcr,
     };
     VKCHK_GOTO(vkCreatePipelineLayout(v->dev, &plci, NULL, &v->playout), "pipeline layout");
 
-    VkComputePipelineCreateInfo cpci = {
-        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-        .stage = {
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-            .module = v->shader,
-            .pName = "main",
-        },
-        .layout = v->playout,
-    };
-    VKCHK_GOTO(vkCreateComputePipelines(v->dev, VK_NULL_HANDLE, 1, &cpci, NULL, &v->pipeline),
-           "compute pipeline");
+    VKCHK_GOTO(make_pipeline(v, rv_vk_matvec_f32_spv, rv_vk_matvec_f32_spv_len, &v->pipe_f32),
+               "f32 pipeline");
+    VKCHK_GOTO(make_pipeline(v, rv_vk_matvec_f16_spv, rv_vk_matvec_f16_spv_len, &v->pipe_f16),
+               "f16 pipeline");
+    VKCHK_GOTO(make_pipeline(v, rv_vk_matvec_q8_0_spv, rv_vk_matvec_q8_0_spv_len, &v->pipe_q8_0),
+               "q8_0 pipeline");
 
     VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VKCHK_GOTO(vkCreateFence(v->dev, &fci, NULL, &v->fence), "fence");
 
-    /* descriptor set */
     VkDescriptorPoolSize poolsz = {
         .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         .descriptorCount = 16,
@@ -312,29 +393,23 @@ rv_vk *rv_vk_create(int verbose) {
         .pPoolSizes = &poolsz,
         .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
     };
-    VkDescriptorPool dpool;
-    VKCHK_GOTO(vkCreateDescriptorPool(v->dev, &dpci, NULL, &dpool), "descriptor pool");
+    VKCHK_GOTO(vkCreateDescriptorPool(v->dev, &dpci, NULL, &v->dpool), "descriptor pool");
     VkDescriptorSetAllocateInfo dsai = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-        .descriptorPool = dpool,
+        .descriptorPool = v->dpool,
         .descriptorSetCount = 1,
-        .pSetLayouts = &dsl,
+        .pSetLayouts = &v->dsl,
     };
-    VkDescriptorSet ds;
-    VKCHK_GOTO(vkAllocateDescriptorSets(v->dev, &dsai, &ds), "alloc ds");
+    VKCHK_GOTO(vkAllocateDescriptorSets(v->dev, &dsai, &v->ds), "alloc ds");
 
-    /* pre-size buffers lazily; store ds for later writes - we keep it in
-     * the struct via a small extension: reuse pipeline layout only. We
-     * stash the descriptor set in an extra field. */
-    v->ds = ds;
-    v->dsl = dsl;
-    v->dpool = dpool;
-
-    if (verbose)
-        RV_INFO("vulkan: device '%s' (api %u.%u.%u)", v->props.deviceName,
+    if (verbose) {
+        RV_INFO("vulkan: device '%s' (api %u.%u.%u) %s",
+                v->props.deviceName,
                 VK_VERSION_MAJOR(v->props.apiVersion),
                 VK_VERSION_MINOR(v->props.apiVersion),
-                VK_VERSION_PATCH(v->props.apiVersion));
+                VK_VERSION_PATCH(v->props.apiVersion),
+                v->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? "(CPU driver)" : "");
+    }
     return v;
 fail:
     vkDestroyInstance(v->inst, NULL);
@@ -342,44 +417,123 @@ fail:
     return NULL;
 }
 
+void rv_vk_set_mode(rv_vk *vk, rv_vk_mode mode) {
+    if (vk)
+        vk->mode = mode;
+}
+
+rv_vk_mode rv_vk_get_mode(const rv_vk *vk) { return vk ? vk->mode : RV_VK_MODE_OFF; }
+
+void rv_vk_set_weight_budget(rv_vk *vk, uint64_t bytes) {
+    if (vk && bytes >= (1ull << 20))
+        vk->budget = bytes;
+}
+
+void rv_vk_stats(const rv_vk *vk, uint64_t *uploads, uint64_t *upload_bytes,
+                 uint64_t *cached, uint64_t *hits, uint64_t *misses) {
+    if (!vk) return;
+    if (uploads) *uploads = vk->uploads;
+    if (upload_bytes) *upload_bytes = vk->upload_bytes;
+    if (cached) *cached = vk->used;
+    if (hits) *hits = vk->hits;
+    if (misses) *misses = vk->misses;
+}
+
 void rv_vk_destroy(rv_vk *vk) {
     if (!vk)
         return;
-    if (vk->wmap) vkUnmapMemory(vk->dev, vk->wmem);
+    if (vk->verbose && vk->uploads) {
+        int n = 0;
+        for (struct wentry *e = vk->lru_head; e; e = e->next) n++;
+        RV_INFO("vulkan: %llu uploads (%.1f MiB), cache hits %llu / misses %llu, "
+                "%d entries alive, used %.1f MiB, %d segments x %.0f MiB",
+                (unsigned long long)vk->uploads,
+                vk->upload_bytes / 1048576.0,
+                (unsigned long long)vk->hits, (unsigned long long)vk->misses,
+                n, vk->used / 1048576.0, vk->wseg_n,
+                vk->wseg_cap / 1048576.0);
+    }
+    for (int i = 0; i < vk->wseg_n; i++) {
+        if (vk->wseg[i].map) vkUnmapMemory(vk->dev, vk->wseg[i].m);
+        if (vk->wseg[i].b) vkDestroyBuffer(vk->dev, vk->wseg[i].b, NULL);
+        if (vk->wseg[i].m) vkFreeMemory(vk->dev, vk->wseg[i].m, NULL);
+    }
     if (vk->xmap) vkUnmapMemory(vk->dev, vk->xmem);
     if (vk->ymap) vkUnmapMemory(vk->dev, vk->ymem);
-    if (vk->wbuf) vkDestroyBuffer(vk->dev, vk->wbuf, NULL);
     if (vk->xbuf) vkDestroyBuffer(vk->dev, vk->xbuf, NULL);
     if (vk->ybuf) vkDestroyBuffer(vk->dev, vk->ybuf, NULL);
-    if (vk->wmem) vkFreeMemory(vk->dev, vk->wmem, NULL);
     if (vk->xmem) vkFreeMemory(vk->dev, vk->xmem, NULL);
     if (vk->ymem) vkFreeMemory(vk->dev, vk->ymem, NULL);
     if (vk->fence) vkDestroyFence(vk->dev, vk->fence, NULL);
-    if (vk->pipeline) vkDestroyPipeline(vk->dev, vk->pipeline, NULL);
+    if (vk->pipe_f32) vkDestroyPipeline(vk->dev, vk->pipe_f32, NULL);
+    if (vk->pipe_f16) vkDestroyPipeline(vk->dev, vk->pipe_f16, NULL);
+    if (vk->pipe_q8_0) vkDestroyPipeline(vk->dev, vk->pipe_q8_0, NULL);
     if (vk->playout) vkDestroyPipelineLayout(vk->dev, vk->playout, NULL);
-    if (vk->shader) vkDestroyShaderModule(vk->dev, vk->shader, NULL);
     if (vk->dpool) vkDestroyDescriptorPool(vk->dev, vk->dpool, NULL);
     if (vk->dsl) vkDestroyDescriptorSetLayout(vk->dev, vk->dsl, NULL);
     if (vk->pool) vkDestroyCommandPool(vk->dev, vk->pool, NULL);
     if (vk->dev) vkDestroyDevice(vk->dev, NULL);
     if (vk->inst) vkDestroyInstance(vk->inst, NULL);
+    while (vk->lru_head) {
+        struct wentry *e = vk->lru_head;
+        vk->lru_head = e->next;
+        free(e);
+    }
+    while (vk->free_list) {
+        struct wfree *f = vk->free_list;
+        vk->free_list = f->next;
+        free(f);
+    }
     free(vk);
 }
 
-/* grow W buffer; returns 0 ok */
-static int ensure_w(rv_vk *v, uint64_t bytes) {
-    if (v->wcap >= bytes)
+/* --- weight cache ------------------------------------------------------- */
+
+static void lru_unlink(rv_vk *v, struct wentry *e) {
+    if (e->prev) e->prev->next = e->next; else v->lru_head = e->next;
+    if (e->next) e->next->prev = e->prev; else v->lru_tail = e->prev;
+    e->next = e->prev = NULL;
+}
+
+static void lru_push_front(rv_vk *v, struct wentry *e) {
+    e->prev = NULL;
+    e->next = v->lru_head;
+    if (v->lru_head) v->lru_head->prev = e;
+    v->lru_head = e;
+    if (!v->lru_tail) v->lru_tail = e;
+}
+
+/* ensure at least one segment exists; segments are capped at
+ * min(budget, maxStorageBufferRange, 128 MiB .. 1 GiB) so a single
+ * tensor always fits in one segment (shader addresses within one
+ * bound range). Returns 0 ok. */
+static int wseg_init(rv_vk *v) {
+    if (v->wseg_n > 0)
         return 0;
-    if (v->wmap) {
-        vkUnmapMemory(v->dev, v->wmem);
-        vkDestroyBuffer(v->dev, v->wbuf, NULL);
-        vkFreeMemory(v->dev, v->wmem, NULL);
-        v->wmap = NULL;
-    }
-    struct buf b;
-    if (make_buffer(v, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &b) != 0)
+    uint64_t cap = v->budget;
+    if (cap > (uint64_t)v->props.limits.maxStorageBufferRange)
+        cap = v->props.limits.maxStorageBufferRange;
+    if (cap > (1ull << 30))
+        cap = 1ull << 30;
+    if (cap < (16ull << 20))
+        cap = 16ull << 20;
+    if (make_buffer(v, cap, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &v->wseg[0]) != 0)
         return -1;
-    v->wbuf = b.b; v->wmem = b.m; v->wmap = b.map; v->wcap = bytes;
+    v->wseg_n = 1;
+    v->wseg_cap = cap;
+    v->wtotal = cap;
+    return 0;
+}
+
+/* add a segment (up to RV_VK_WSEGMENTS); returns 0 ok, -1 no space */
+static int wseg_add(rv_vk *v) {
+    if (v->wseg_n >= RV_VK_WSEGMENTS)
+        return -1;
+    if (make_buffer(v, v->wseg_cap, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                    &v->wseg[v->wseg_n]) != 0)
+        return -1;
+    v->wseg_n++;
+    v->wtotal += v->wseg_cap;
     return 0;
 }
 
@@ -415,8 +569,151 @@ static int ensure_y(rv_vk *v, uint64_t bytes) {
     return 0;
 }
 
-static void write_ds(rv_vk *v) {
-    VkDescriptorBufferInfo wi = {v->wbuf, 0, VK_WHOLE_SIZE};
+/* fetch the device span of a weight block, uploading it if new.
+ * Returns 0 and fills seg/off on success; -1 if it cannot be cached. */
+static int wcache_get(rv_vk *v, const void *host, uint64_t bytes, int type,
+                      int *seg_out, uint64_t *off_out) {
+    uint64_t hsh = whash(host, bytes);
+    for (struct wentry *e = v->lru_head; e; e = e->next)
+        if (e->host == host && e->type == type && e->bytes == bytes &&
+            e->hash == hsh) {
+            e->last_use = ++v->lru_clock;
+            lru_unlink(v, e);
+            lru_push_front(v, e);
+            v->hits++;
+            *seg_out = e->seg;
+            *off_out = e->dev_off;
+            return 0;
+        }
+    v->misses++;
+
+    if (wseg_init(v) != 0)
+        return -1;
+    if (bytes > v->wseg_cap || bytes > v->budget) {
+        if (v->verbose && v->misses < 8)
+            RV_WARN("vulkan: weight block %.1f MiB over segment/budget cap, skipped",
+                    bytes / 1048576.0);
+        return -1;
+    }
+
+    /* make room: evict from the LRU tail until the entry fits */
+    while (v->used + bytes > v->budget && v->lru_tail) {
+        struct wentry *e = v->lru_tail;
+        lru_unlink(v, e);
+        v->used -= e->bytes;
+        struct wfree *f = malloc(sizeof(*f));
+        f->seg = e->seg;
+        f->off = e->dev_off;
+        f->bytes = e->bytes;
+        f->next = v->free_list;
+        v->free_list = f;
+        free(e);
+    }
+
+    /* allocate a span: first-fit from the free list, else bump in the
+     * last segment, else add a segment */
+    int seg = -1;
+    uint64_t off = UINT64_MAX;
+    for (struct wfree **pp = &v->free_list; *pp; pp = &(*pp)->next) {
+        if ((*pp)->bytes >= bytes) {
+            seg = (*pp)->seg;
+            off = (*pp)->off;
+            struct wfree *dead = *pp;
+            if (dead->bytes >= bytes + 256) {   /* split the span */
+                dead->off += bytes;
+                dead->bytes -= bytes;
+            } else {
+                *pp = dead->next;
+                free(dead);
+            }
+            break;
+        }
+    }
+    if (seg == -1) {
+        /* per-segment bump allocator (segments are append-only) */
+        uint64_t *bump = &v->seg_bump;
+        while (v->seg_active < (uint64_t)v->wseg_n &&
+               (*bump) + bytes > v->wseg_cap) {
+            /* move to the next segment */
+            v->seg_active++;
+            (*bump) = 0;
+        }
+        if (v->seg_active < (uint64_t)v->wseg_n && (*bump) + bytes <= v->wseg_cap) {
+            seg = (int)v->seg_active;
+            off = *bump;
+            *bump += bytes;
+        } else if (wseg_add(v) == 0) {
+            seg = v->wseg_n - 1;
+            off = 0;
+            v->seg_active = (uint64_t)seg;
+            v->seg_bump = bytes;
+        } else {
+            /* no more segments: evict to fit and retry first-fit */
+            while (v->lru_tail) {
+                struct wentry *e = v->lru_tail;
+                lru_unlink(v, e);
+                v->used -= e->bytes;
+                struct wfree *f = malloc(sizeof(*f));
+                f->seg = e->seg;
+                f->off = e->dev_off;
+                f->bytes = e->bytes;
+                f->next = v->free_list;
+                v->free_list = f;
+                free(e);
+                for (struct wfree **pp = &v->free_list; *pp; pp = &(*pp)->next) {
+                    if ((*pp)->bytes >= bytes) {
+                        seg = (*pp)->seg;
+                        off = (*pp)->off;
+                        struct wfree *dead = *pp;
+                        if (dead->bytes >= bytes + 256) {
+                            dead->off += bytes;
+                            dead->bytes -= bytes;
+                        } else {
+                            *pp = dead->next;
+                            free(dead);
+                        }
+                        break;
+                    }
+                }
+                if (seg != -1)
+                    break;
+            }
+            if (seg == -1)
+                return -1;
+        }
+    }
+
+    struct wentry *e = calloc(1, sizeof(*e));
+    e->host = host;
+    e->bytes = bytes;
+    e->hash = hsh;
+    e->seg = seg;
+    e->dev_off = off;
+    e->type = type;
+    e->last_use = ++v->lru_clock;
+    v->used += bytes;
+    lru_push_front(v, e);
+    v->uploads++;
+    v->upload_bytes += bytes;
+    memcpy((char *)v->wseg[seg].map + off, host, bytes);
+    *seg_out = seg;
+    *off_out = off;
+    return 0;
+}
+
+/* --- dispatch ------------------------------------------------------------ */
+
+static VkPipeline pipe_for(rv_vk *v, int type) {
+    switch (type) {
+    case RV_TENSOR_F32: return v->pipe_f32;
+    case RV_TENSOR_F16: return v->pipe_f16;
+    case RV_TENSOR_Q8_0: return v->pipe_q8_0;
+    default: return VK_NULL_HANDLE;
+    }
+}
+
+static void write_ds(rv_vk *v, int wseg, uint64_t woff, uint64_t wlen) {
+    VkDescriptorBufferInfo wi = {v->wseg[wseg].b, woff, wlen};
     VkDescriptorBufferInfo xi = {v->xbuf, 0, VK_WHOLE_SIZE};
     VkDescriptorBufferInfo yi = {v->ybuf, 0, VK_WHOLE_SIZE};
     VkWriteDescriptorSet ws[3] = {
@@ -430,43 +727,43 @@ static void write_ds(rv_vk *v) {
     vkUpdateDescriptorSets(v->dev, 3, ws, 0, NULL);
 }
 
-int rv_vk_matvec(rv_vk *v, const float *W, uint64_t rows, uint64_t cols,
-                 const float *x, float *out) {
-    return rv_vk_matvec_many(v, W, rows, cols, x, out, 1);
+/* row-block bytes for a weight type */
+static uint64_t wbytes_for(int type, uint64_t rows, uint64_t cols) {
+    switch (type) {
+    case RV_TENSOR_F32:  return rows * cols * 4;
+    case RV_TENSOR_F16:  return rows * cols * 2;
+    case RV_TENSOR_Q8_0: return rows * (cols / 32) * 34;
+    default: return 0;
+    }
 }
 
-int rv_vk_matvec_many(rv_vk *v, const float *W, uint64_t rows, uint64_t cols,
-                      const float *xs, float *outs, uint64_t n) {
-    const uint64_t wbytes = rows * cols * 4;
-    const uint64_t xbytes = n * cols * 4;
-    const uint64_t ybytes = n * rows * 4;
-    if (ensure_w(v, wbytes) || ensure_x(v, xbytes) || ensure_y(v, ybytes))
-        return -1;
-
-    /* upload */
-    memcpy(v->wmap, W, wbytes);
-    memcpy(v->xmap, xs, xbytes);
-    write_ds(v);
-
-    /* push constants: rows, cols, n */
-    struct { uint32_t rows, cols, n; } pc = {(uint32_t)rows, (uint32_t)cols, (uint32_t)n};
+/* core: dispatch rows [row0,row1) of W(rows x cols) times nvec input
+ * vectors. offs = device offset of the W block. out stride = row1-row0
+ * per vector. */
+static int dispatch_range(rv_vk *v, VkPipeline pipe, int wseg, uint64_t woff,
+                          uint64_t wlen, uint64_t cols, uint64_t row0,
+                          uint64_t row1, uint64_t nvec) {
+    struct { uint32_t cols, row0, row1, nvec; } pc = {
+        (uint32_t)cols, (uint32_t)row0, (uint32_t)row1, (uint32_t)nvec,
+    };
+    write_ds(v, wseg, woff, wlen);
 
     VkCommandBufferBeginInfo bi = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
     VKCHK(vkBeginCommandBuffer(v->cmd, &bi), "begin");
-    vkCmdBindPipeline(v->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, v->pipeline);
+    vkCmdBindPipeline(v->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vkCmdBindDescriptorSets(v->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, v->playout,
                             0, 1, &v->ds, 0, NULL);
     vkCmdPushConstants(v->cmd, v->playout,
                        VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-    /* dispatch: each invocation computes one (row, vec) dot product;
-     * total = rows * n invocations */
-    uint64_t total = rows * n;
+    uint64_t total = (row1 - row0) * nvec;
     uint64_t groups = (total + RV_VK_WG_SIZE - 1) / RV_VK_WG_SIZE;
     if (groups == 0)
         groups = 1;
+    if (groups > v->props.limits.maxComputeWorkGroupCount[0])
+        groups = v->props.limits.maxComputeWorkGroupCount[0];
     vkCmdDispatch(v->cmd, (uint32_t)groups, 1, 1);
     VKCHK(vkEndCommandBuffer(v->cmd), "end");
 
@@ -478,8 +775,107 @@ int rv_vk_matvec_many(rv_vk *v, const float *W, uint64_t rows, uint64_t cols,
     VKCHK(vkQueueSubmit(v->queue, 1, &si, v->fence), "submit");
     VKCHK(vkWaitForFences(v->dev, 1, &v->fence, VK_TRUE, UINT64_MAX), "wait");
     vkResetFences(v->dev, 1, &v->fence);
+    return 0;
+}
 
-    memcpy(outs, v->ymap, ybytes);
+int rv_vk_matvec_typed(rv_vk *v, int type, const void *W,
+                       uint64_t rows, uint64_t cols,
+                       const float *x, float *out, uint64_t nvec) {
+    if (v->mode == RV_VK_MODE_OFF)
+        return -1;
+    VkPipeline pipe = pipe_for(v, type);
+    if (!pipe)
+        return -1;
+    uint64_t wb = wbytes_for(type, rows, cols);
+    if (!wb)
+        return -1;
+    int wseg = 0;
+    uint64_t off = 0;
+    if (wcache_get(v, W, wb, type, &wseg, &off) != 0)
+        return -1;
+    if (ensure_x(v, nvec * cols * 4) || ensure_y(v, nvec * rows * 4))
+        return -1;
+    memcpy(v->xmap, x, nvec * cols * 4);
+    if (dispatch_range(v, pipe, wseg, off, wb, cols, 0, rows, nvec) != 0)
+        return -1;
+    memcpy(out, v->ymap, nvec * rows * 4);
+    return 0;
+}
+
+int rv_vk_matvec(rv_vk *v, const float *W, uint64_t rows, uint64_t cols,
+                 const float *x, float *out) {
+    return rv_vk_matvec_typed(v, RV_TENSOR_F32, W, rows, cols, x, out, 1);
+}
+
+int rv_vk_matvec_many(rv_vk *v, const float *W, uint64_t rows, uint64_t cols,
+                      const float *xs, float *outs, uint64_t n) {
+    return rv_vk_matvec_typed(v, RV_TENSOR_F32, W, rows, cols, xs, outs, n);
+}
+
+/* hybrid: GPU computes rows [0,gsplit), CPU does [gsplit,rows). The GPU
+ * half is submitted async, the caller runs its CPU half, then waits.
+ * Split into two entry points: begin (submit, returns 0 when there is
+ * a GPU part) and end (wait + copy back). */
+int rv_vk_matvec_range_begin(rv_vk *v, int type, const void *W,
+                             uint64_t rows, uint64_t cols,
+                             const float *x, uint64_t nvec,
+                             uint64_t row0, uint64_t row1) {
+    if (v->mode == RV_VK_MODE_OFF)
+        return -1;
+    VkPipeline pipe = pipe_for(v, type);
+    if (!pipe)
+        return -1;
+    uint64_t wb = wbytes_for(type, rows, cols);
+    int wseg = 0;
+    uint64_t off = 0;
+    if (wcache_get(v, W, wb, type, &wseg, &off) != 0)
+        return -1;
+    if (ensure_x(v, nvec * cols * 4) || ensure_y(v, nvec * rows * 4))
+        return -1;
+    memcpy(v->xmap, x, nvec * cols * 4);
+
+    /* submit without waiting */
+    struct { uint32_t cols, row0, row1, nvec; } pc = {
+        (uint32_t)cols, (uint32_t)row0, (uint32_t)row1, (uint32_t)nvec,
+    };
+    write_ds(v, wseg, off, wb);
+    VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    VKCHK(vkBeginCommandBuffer(v->cmd, &bi), "begin");
+    vkCmdBindPipeline(v->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(v->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, v->playout,
+                            0, 1, &v->ds, 0, NULL);
+    vkCmdPushConstants(v->cmd, v->playout,
+                       VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    uint64_t total = (row1 - row0) * nvec;
+    uint64_t groups = (total + RV_VK_WG_SIZE - 1) / RV_VK_WG_SIZE;
+    if (groups == 0)
+        groups = 1;
+    if (groups > v->props.limits.maxComputeWorkGroupCount[0])
+        groups = v->props.limits.maxComputeWorkGroupCount[0];
+    vkCmdDispatch(v->cmd, (uint32_t)groups, 1, 1);
+    VKCHK(vkEndCommandBuffer(v->cmd), "end");
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &v->cmd,
+    };
+    VKCHK(vkQueueSubmit(v->queue, 1, &si, v->fence), "submit");
+    return 0;
+}
+
+int rv_vk_matvec_range_end(rv_vk *v, float *out, uint64_t out_off,
+                           uint64_t row0, uint64_t row1, uint64_t nvec) {
+    VKCHK(vkWaitForFences(v->dev, 1, &v->fence, VK_TRUE, UINT64_MAX), "wait");
+    vkResetFences(v->dev, 1, &v->fence);
+    /* y layout: per vector, (row1-row0) floats starting at row0 */
+    uint64_t span = row1 - row0;
+    for (uint64_t k = 0; k < nvec; k++)
+        memcpy(out + k * out_off,
+               (const float *)((char *)v->ymap + (k * span + (row0 - row0)) * 4),
+               span * 4);
     return 0;
 }
 

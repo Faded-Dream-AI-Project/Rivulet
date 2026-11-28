@@ -1,0 +1,67 @@
+#version 450
+/* rivulet - F16 row matvec (weights stored as half2-packed raw bits)
+ * out[r] = sum_c f16_to_f32(W[r*cols+c]) * x[c]
+ * We read halves via a uint array (2 halves per uint), big-endian
+ * pair order like gguf memory layout: uint k holds h[2k] in low
+ * 16 bits, h[2k+1] in high 16 bits (little-endian load). */
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Wbuf { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer Xbuf { float x[]; };
+layout(set = 0, binding = 2) buffer Ybuf  { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint cols;
+    uint row0;
+    uint row1;
+    uint nvec;
+} pc;
+
+float hf(uint hbits) {
+    /* IEEE 754 half -> float bit twiddle: sign 15, exp [14:10], man [9:0] */
+    uint sign = (hbits >> 15) & 0x1u;
+    uint exp  = (hbits >> 10) & 0x1fu;
+    uint man  = hbits & 0x3ffu;
+    uint bits;
+    if (exp == 0u) {
+        if (man == 0u) {
+            bits = sign << 31;                       /* +-0 */
+        } else {
+            /* subnormal: renormalize into float32 */
+            uint e = 0u;
+            uint m = man;
+            while ((m & 0x400u) == 0u) { m <<= 1; e++; }
+            m &= 0x3ffu;
+            bits = (sign << 31) | ((127u - 15u - e) << 23) | (m << 13);
+        }
+    } else if (exp == 31u) {
+        bits = (sign << 31) | (255u << 23) | (man << 13);   /* inf/nan */
+    } else {
+        bits = (sign << 31) | ((exp - 15u + 127u) << 23) | (man << 13);
+    }
+    return uintBitsToFloat(bits);
+}
+
+void main() {
+    uint total = (pc.row1 - pc.row0) * pc.nvec;
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= total) return;
+    uint vec = id / (pc.row1 - pc.row0);
+    uint r = pc.row0 + (id % (pc.row1 - pc.row0));
+    const uint cols = pc.cols;
+    uint roww = r * cols / 2u;          /* uint index of row start (cols even) */
+    uint rowx = vec * cols;
+    float acc = 0.0;
+    uint c = 0;
+    /* pairs */
+    for (; c + 1u < cols; c += 2u) {
+        uint p = w[roww + c / 2u];
+        acc += hf(p & 0xffffu) * x[rowx + c];
+        acc += hf(p >> 16) * x[rowx + c + 1u];
+    }
+    if (c < cols) {  /* odd tail */
+        uint p = w[roww + c / 2u];
+        acc += hf(p & 0xffffu) * x[rowx + c];
+    }
+    y[vec * (pc.row1 - pc.row0) + (r - pc.row0)] = acc;
+}

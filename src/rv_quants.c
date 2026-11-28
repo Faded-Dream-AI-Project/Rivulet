@@ -577,6 +577,62 @@ static void matvec_worker(void *vjob, int worker, int nworkers) {
     }
 }
 
+/* range variant: compute rows [row0,row1) only, into y+row0.
+ * Used by the hybrid GPU+CPU path: the GPU computes [0,row0).
+ * NOTE: single-threaded; the CPU half of hybrid intentionally runs on
+ * ONE worker while the GPU stream is busy (rv_pool threads stay free
+ * for the GPU driver's own software rasterization on llvmpipe). */
+void rv_matvec_quant_range(uint32_t type,
+                           const void *w_blocks, uint64_t n, uint64_t m,
+                           const float *x, float *y,
+                           uint64_t row0, uint64_t row1, int nthreads) {
+    (void)nthreads;
+    bool need_q8 = (type == RV_TENSOR_Q4_0 || type == RV_TENSOR_Q4_1 ||
+                    type == RV_TENSOR_Q5_0 || type == RV_TENSOR_Q5_1 ||
+                    type == RV_TENSOR_Q8_0);
+    rv_q8_0_t *xq = NULL;
+    if (need_q8) {
+        xq = rv_aligned_alloc(32, m / 32 * sizeof(rv_q8_0_t));
+        rv_quantize_row_q8_0(x, xq, m);
+    }
+    uint64_t bs, bb;
+    rv_quant_shape(type, &bs, &bb);
+    uint64_t blocks_per_row = m / bs;
+    for (uint64_t i = row0; i < row1 && i < n; i++) {
+        const char *row = (const char *)w_blocks + i * blocks_per_row * bb;
+        float acc;
+        switch (type) {
+        case RV_TENSOR_Q8_0: acc = dot_q8_0_q8_0(row, xq, blocks_per_row); break;
+        case RV_TENSOR_F16: {
+            float tmp[QK_K > 32 ? QK_K : 32];
+            uint64_t nb = m / bs;
+            acc = 0;
+            for (uint64_t ib = 0; ib < nb; ib++) {
+                deq_f16(row + ib * bb, tmp, bs);
+                acc += rv_vec_dot_f32(tmp, x + ib * bs, bs);
+            }
+            break;
+        }
+        case RV_TENSOR_F32:
+            acc = rv_vec_dot_f32((const float *)row, x, m);
+            break;
+        default: {
+            float tmp[QK_K];
+            acc = 0;
+            uint64_t nb = m / bs;
+            for (uint64_t ib = 0; ib < nb; ib++) {
+                rv_dequant_row(type, row + ib * bb, tmp, bs);
+                acc += rv_vec_dot_f32(tmp, x + ib * bs, bs);
+            }
+            break;
+        }
+        }
+        y[i] = acc;
+    }
+    if (xq)
+        rv_aligned_free(xq);
+}
+
 void rv_matvec_quant(uint32_t type,
                      const void *w_blocks, uint64_t n, uint64_t m,
                      const float *x, float *y, int nthreads) {

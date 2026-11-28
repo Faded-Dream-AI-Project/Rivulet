@@ -1,0 +1,31 @@
+#version 450
+/* rivulet - F32 row matvec
+ * out[r] = sum_c W[r*cols + c] * x[c]  for r in [row0, row1)
+ * one invocation per output row. */
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Wbuf { float w[]; };
+layout(set = 0, binding = 1) readonly buffer Xbuf { float x[]; };
+layout(set = 0, binding = 2) buffer Ybuf  { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint cols;
+    uint row0;
+    uint row1;
+    uint nvec;   /* batch: number of consecutive x vectors / y rows */
+} pc;
+
+void main() {
+    /* global id enumerates (row, vec) pairs */
+    uint total = (pc.row1 - pc.row0) * pc.nvec;
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= total) return;
+    uint vec = id / (pc.row1 - pc.row0);
+    uint r = pc.row0 + (id % (pc.row1 - pc.row0));
+    const uint cols = pc.cols;
+    float acc = 0.0;
+    const uint xbase = vec * cols;
+    for (uint c = 0; c < cols; c++)
+        acc += w[r * cols + c] * x[xbase + c];
+    y[vec * (pc.row1 - pc.row0) + (r - pc.row0)] = acc;
+}

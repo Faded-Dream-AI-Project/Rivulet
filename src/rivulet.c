@@ -54,6 +54,7 @@ int main(int argc, char **argv) {
     int top_k = 0;
     bool chat_mode = false;
     bool use_vk = false;
+    rv_vk_mode vk_mode = RV_VK_MODE_GPU;
     const char *image_path = NULL;
     const char *mmproj_path = NULL;
     bool info_only = false;
@@ -70,6 +71,9 @@ int main(int argc, char **argv) {
         {"top-p", required_argument, NULL, 1001},
         {"chat", no_argument, NULL, 1005},
         {"vk", no_argument, NULL, 1006},
+        {"gpu", no_argument, NULL, 1009},
+        {"cpu", no_argument, NULL, 1010},
+        {"hybrid", no_argument, NULL, 1011},
         {"image", required_argument, NULL, 1007},
         {"mmproj", required_argument, NULL, 1008},
         {"perplexity", required_argument, NULL, 1002},
@@ -90,7 +94,10 @@ int main(int argc, char **argv) {
         case 1004: top_k = atoi(optarg); break;
         case 1001: top_p = strtof(optarg, NULL); break;
         case 1005: chat_mode = true; break;
-        case 1006: use_vk = true; break;
+        case 1006: use_vk = true; vk_mode = RV_VK_MODE_GPU; break;
+        case 1009: use_vk = true; vk_mode = RV_VK_MODE_GPU; break;
+        case 1010: use_vk = false; break;
+        case 1011: use_vk = true; vk_mode = RV_VK_MODE_HYBRID; break;
         case 1007: image_path = optarg; break;
         case 1008: mmproj_path = optarg; break;
         case 1002: ppl_file = optarg; break;
@@ -114,6 +121,8 @@ int main(int argc, char **argv) {
         .resident_layers = resident,
         .max_ctx = ctx,
         .use_vk = use_vk,
+        .vk_mode = vk_mode,
+        .vk_split = 0.0f,
         .verbose = 1,
     };
     rv_model *m = NULL;

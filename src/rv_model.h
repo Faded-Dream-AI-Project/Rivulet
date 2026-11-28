@@ -9,6 +9,7 @@
 #define RV_MODEL_H
 
 #include "rv_common.h"
+#include "rv_vk.h"
 #include "rv_gguf.h"
 #include "rv_stream.h"
 #include "rv_tokenizer.h"
@@ -49,7 +50,9 @@ typedef struct {
     uint64_t rss_budget_bytes;    /* 0: keep all pinned layers in a small ring */
     uint32_t resident_layers;     /* how many layers to keep resident (>=1) */
     uint32_t max_ctx;             /* 0: model ctx_train */
-    int use_vk;                   /* optional Vulkan compute offload (F16/F32) */
+    int use_vk;                   /* 0: CPU only */
+    rv_vk_mode vk_mode;           /* GPU or HYBRID when use_vk */
+    float vk_split;               /* hybrid row split (0 = auto-calibrate) */
     int verbose;
 } rv_model_cfg;
 

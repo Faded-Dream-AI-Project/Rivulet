@@ -183,3 +183,79 @@ numerics previously verified per-node against llama-mtmd-debug.
 - MM generation tends to answer in 1 token then `<end_of_utterance>`
   (oracle with its full template is more verbose) - template/system-prompt
   parity is a polish item, not a correctness one
+
+
+## Phase 2.5: full Vulkan compute - cpu/gpu/hybrid modes (2026-11-28, session 4)
+
+### What landed
+Three execution modes on the CLI (default CPU, unchanged behavior):
+- `--cpu`  : pure CPU AVX2 (default)
+- `--gpu`  : every F32/F16/Q8_0 matvec dispatched to the Vulkan device
+- `--hybrid`: each matvec row-split - GPU runs async on rows [0,split),
+  CPU threads compute [split,rows) concurrently, then join. The split
+  self-calibrates at load (timed GPU vs CPU matvec on the ffn shape).
+
+### Device weight cache
+- weights upload ONCE (LRU, content-hash guarded against recycled
+  host pointers), then dispatch from device memory: steady-state
+  decode shows 100% cache hits (e.g. qwen q8_0: 168 uploads, then
+  4032 hits, 0 misses)
+- the W pool is segmented (16 x min(budget, maxStorageBufferRange)):
+  devices that cap a single storage buffer range (llvmpipe: 128 MiB)
+  still cache the whole model across segments; free-list + evict-to-fit
+  allocation, geometric growth, content preserved across growth
+- budget: 3 GiB default, `RV_VK_BUDGET_MB` env override
+
+### Shaders (shaders/, compiled by scripts/spv_bundle.py -> src/rv_vk_spv.h)
+- `rv_vk_matvec_f32.comp`  - row matvec, push-constant cols/row0/row1/nvec
+- `rv_vk_matvec_f16.comp`  - in-shader f16 decode (correct bit twiddle:
+  sign 15 / exp [14:10] / man [9:0], incl. subnormal renormalize)
+- `rv_vk_matvec_q8_0.comp` - in-shader q8_0 dequant (34-byte blocks,
+  unaligned byte addressing, f16 scale + sign-extended int8s)
+- one invocation per (row, vector); batch (nvec) and row-range (hybrid)
+  come from the same pipelines via push constants
+
+### Bugs found during bring-up (worth remembering)
+1. `hf()` in the f16/q8 shaders used a pre-shifted-bit extraction
+   (exp = (h>>3)&0x1f instead of (h>>10)&0x1f) - half of all f16
+   values decoded to garbage. Fixed with a proper bit-twiddle + subnormal
+   renormalization; verified by exact micro tests.
+2. `src/rv_vk_spv.h` was not a Makefile prerequisite: editing shaders
+   regenerated the header but `make` kept linking the OLD spv silently
+   (the "impossible" f16 test pass was the stale pipeline). Now a dep
+   of rivulet + test_vk, and scripts/check_spv_embed.py verifies the
+   embedded bytes.
+3. llvmpipe maxStorageBufferRange = 128 MiB silently clamped the whole
+   cache budget (single-buffer design), causing permanent LRU thrash
+   (0% hits, 1 GB re-uploaded per pass). Fixed with the segment design.
+4. Weight cache keyed by host pointer alone is unsafe under malloc
+   address reuse - added a sampled content hash (FNV over first/last
+   4 KiB) verified on every hit.
+
+### Validation (2 CPU threads, llvmpipe software device)
+| mode  | qwen q8_0 tok/s | qwen PPL | smollm PPL | output check |
+|-------|-----------------|----------|------------|--------------|
+| cpu   | 8.4             | 53.23    | 95.52      | " Paris..."  |
+| gpu   | 1.5             | 55.72    | 95.28      | identical text |
+| hybrid| 6.2-7.0         | -        | 95.48      | identical text |
+
+Notes: llvmpipe is a CPU rasterizer, so "gpu" mode moves work between
+two software paths - hybrid wins on this box by overlapping them; on
+real GPUs expect gpu/hybrid to beat cpu outright. Hybrid calibrated to
+17% GPU on the ffn shape (15ms gpu vs 3ms cpu). f16 model end-to-end
+through the f16 shader: correct (" Paris...", 682 MiB cached, 6
+segments). Multimodal in gpu mode: " rectangle" (same as cpu).
+
+Tests: make test 5/5; build/test_vk covers F32 (5 shapes + nvec
+batch), F16, Q8_0 (typed + row-range + deterministic micro), all OK
+on lavapipe; over-budget blocks now count as skip, not failure.
+
+### Files
+- src/rv_vk.{c,h}: segment cache, 3 pipelines, range API, modes, stats
+- src/rv_vk_stub.c: matching stub for header-less builds
+- src/rv_model.{c,h}: mode plumbing, GPU paths in proj_matvec and
+  proj_matvec_T (batch), hybrid split + calibration
+- src/rivulet.c: --gpu/--cpu/--hybrid flags (+ --vk = --gpu alias)
+- src/rv_quants.{c,h}: rv_matvec_quant_range (hybrid CPU half)
+- shaders/*.comp + scripts/spv_bundle.py + scripts/check_spv_embed.py
+- tests/test_vk.c: extended device-side correctness suite

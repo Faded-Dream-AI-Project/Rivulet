@@ -39,17 +39,25 @@ else
   $(info rivulet: no Vulkan headers found - building CPU-only (that is fine))
 endif
 
+SPV_HEADERS := src/rv_vk_spv.h
+SPV_SRC := shaders/rv_vk_matvec_f32.comp shaders/rv_vk_matvec_f16.comp shaders/rv_vk_matvec_q8_0.comp
+
 BIN := build/rivulet
 
 all: $(BIN)
 
+# rebuild the embedded SPIR-V bundle when any shader changes.
+# requires glslc (vulkan shaderc); if missing, the checked-in header is used.
+src/rv_vk_spv.h: $(SPV_SRC) scripts/spv_bundle.py
+	python3 scripts/spv_bundle.py $@ $(SPV_SRC)
+
 build:
 	mkdir -p build
 
-build/rivulet: $(SRC) $(VK_SRC) src/rivulet.c | build
+build/rivulet: $(SRC) $(VK_SRC) src/rivulet.c src/rv_vk_spv.h | build
 	$(CC) $(CFLAGS) $(VK_CFLAGS) -o $@ $(SRC) $(VK_SRC) src/rivulet.c $(LDFLAGS) $(VK_LIBS)
 
-build/test_vk: tests/test_vk.c $(SRC) $(VK_SRC) | build
+build/test_vk: tests/test_vk.c $(SRC) $(VK_SRC) src/rv_vk_spv.h | build
 	$(CC) $(CFLAGS) $(VK_CFLAGS) -o $@ tests/test_vk.c $(SRC) $(VK_SRC) $(LDFLAGS) $(VK_LIBS)
 
 build/test_quants: tests/test_quants.c $(SRC) $(VK_SRC) | build

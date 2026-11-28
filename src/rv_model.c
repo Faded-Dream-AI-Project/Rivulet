@@ -50,8 +50,8 @@ struct rv_model {
     float *scratch;
 
     rv_vk *vk;              /* optional compute offload (NULL on CPU-only builds) */
-    uint64_t vk_scratch_elems;
-    float *vk_scratch;      /* f32 staging for weight upload */
+    rv_vk_mode vk_mode;     /* OFF / GPU / HYBRID */
+    float vk_split;         /* hybrid: fraction of rows on the GPU */
 
     uint64_t peak_rss;
     int verbose;
@@ -269,24 +269,31 @@ static void proj_matvec(rv_model *m, const rv_tensor_info *w, const rv_tensor_in
             rows *= w->dim[d];
     }
     const void *data = rv_stream_tensor_data(m->stream, w);
-    /* Vulkan offload for F32/F16 weights (unquantized models): dequant
-     * to a scratch F32 block then dispatch. Quantized blocks stay on the
-     * CPU AVX2 kernels (a GPU upload of int8 blocks needs the dequant in
-     * the shader - phase 2.1). */
-    if (m->vk && (w->type == RV_TENSOR_F16 || w->type == RV_TENSOR_F32) &&
-        rows * cols <= m->vk_scratch_elems) {
-        float *scratch = m->vk_scratch;
-        if (w->type == RV_TENSOR_F16) {
-            const uint16_t *h = (const uint16_t *)data;
-            for (uint64_t i = 0; i < rows * cols; i++)
-                scratch[i] = rv_f16_to_f32(h[i]);
-        } else {
-            memcpy(scratch, data, rows * cols * sizeof(float));
+    int nth = m->pool ? rv_pool_nthreads(m->pool) : 1;
+    /* device-supported types: F32/F16/Q8_0 (in-shader dequant) */
+    int vktype = (w->type == RV_TENSOR_F32 || w->type == RV_TENSOR_F16 ||
+                  w->type == RV_TENSOR_Q8_0);
+    if (m->vk && m->vk_mode == RV_VK_MODE_GPU && vktype) {
+        if (rv_vk_matvec_typed(m->vk, w->type, data, rows, cols, x, y, 1) == 0)
+            goto bias;
+        /* fall through to CPU on device hiccup */
+    } else if (m->vk && m->vk_mode == RV_VK_MODE_HYBRID && vktype && rows >= 64) {
+        uint64_t gsplit = (uint64_t)(m->vk_split * (float)rows);
+        if (gsplit >= 32 && rows - gsplit >= 32) {
+            /* GPU rows [0,gsplit) async; CPU rows [gsplit,rows) now */
+            if (rv_vk_matvec_range_begin(m->vk, w->type, data, rows, cols,
+                                         x, 1, 0, gsplit) == 0) {
+                rv_matvec_quant_range(w->type, data, rows, cols, x, y,
+                                      gsplit, rows, 1);
+                if (rv_vk_matvec_range_end(m->vk, y, rows, 0, gsplit, 1) != 0)
+                    rv_matvec_quant_range(w->type, data, rows, cols, x, y,
+                                          0, gsplit, 1);
+                goto bias;
+            }
         }
-        rv_vk_matvec(m->vk, scratch, rows, cols, x, y);
-    } else {
-        rv_matvec_quant(w->type, data, rows, cols, x, y, m->pool ? rv_pool_nthreads(m->pool) : 1);
     }
+    rv_matvec_quant(w->type, data, rows, cols, x, y, nth);
+bias:;
     if (bias) {
         const float *b = rv_stream_tensor_data(m->stream, bias);
         /* bias tensors are f32 in qwen2 gguf */
@@ -473,8 +480,15 @@ static void proj_matvec_T(rv_model *m, const rv_tensor_info *w, const rv_tensor_
     }
     const void *data = rv_stream_tensor_data(m->stream, w);
     int nth = m->pool ? rv_pool_nthreads(m->pool) : 1;
+    int vktype = (w->type == RV_TENSOR_F32 || w->type == RV_TENSOR_F16 ||
+                  w->type == RV_TENSOR_Q8_0);
+    if (m->vk && m->vk_mode != RV_VK_MODE_OFF && vktype &&
+        rv_vk_matvec_typed(m->vk, w->type, data, rows, cols,
+                           xT, yT, T) == 0)
+        goto biasT;
     for (uint64_t t = 0; t < T; t++)
         rv_matvec_quant(w->type, data, rows, cols, xT + t * cols, yT + t * rows, nth);
+biasT:;
     if (bias) {
         const float *b = rv_stream_tensor_data(m->stream, bias);
         for (uint64_t t = 0; t < T; t++)
@@ -819,14 +833,43 @@ int rv_model_load(rv_model **out, const rv_model_cfg *cfg) {
     m->bat_g = m->bat_u = NULL;
 
     m->vk = NULL;
-    m->vk_scratch = NULL;
-    m->vk_scratch_elems = 0;
+    m->vk_mode = RV_VK_MODE_OFF;
+    m->vk_split = 0.0f;
     if (cfg->use_vk) {
         m->vk = rv_vk_create(cfg->verbose);
         if (m->vk) {
-            /* largest F16/F32 weight we will offload: ffn (ffn x hidden) */
-            m->vk_scratch_elems = (uint64_t)hp->ffn * hp->hidden + 16;
-            m->vk_scratch = rv_aligned_alloc(64, m->vk_scratch_elems * sizeof(float));
+            m->vk_mode = cfg->vk_mode;
+            rv_vk_set_mode(m->vk, m->vk_mode);
+            if (m->vk_mode == RV_VK_MODE_HYBRID) {
+                m->vk_split = cfg->vk_split > 0.0f ? cfg->vk_split : 0.5f;
+                /* quick calibration: time GPU vs CPU on an ffn-shaped
+                 * matvec and tilt the split accordingly */
+                uint64_t rows = hp->ffn, cols = hp->hidden;
+                float *cw = malloc(rows * cols * 4);
+                float *cx = malloc(cols * 4);
+                float *cy = malloc(rows * 4);
+                for (uint64_t i = 0; i < rows * cols; i++)
+                    cw[i] = (float)((i * 2654435761u) % 2000 - 1000) / 1000.0f;
+                for (uint64_t i = 0; i < cols; i++)
+                    cx[i] = (float)(i % 17) * 0.01f;
+                uint64_t t0 = rv_now_ms();
+                if (rv_vk_matvec_typed(m->vk, RV_TENSOR_F32, cw, rows, cols,
+                                       cx, cy, 1) == 0) {
+                    uint64_t t_gpu = rv_now_ms() - t0 + 1;
+                    t0 = rv_now_ms();
+                    rv_matvec_quant(RV_TENSOR_F32, cw, rows, cols, cx, cy,
+                                    cfg->nthreads);
+                    uint64_t t_cpu = rv_now_ms() - t0 + 1;
+                    m->vk_split = (float)t_cpu / (float)(t_cpu + t_gpu);
+                    if (m->vk_split < 0.05f) m->vk_split = 0.05f;
+                    if (m->vk_split > 0.95f) m->vk_split = 0.95f;
+                    RV_INFO("vulkan hybrid split calibrated: gpu %.0f%% "
+                            "(gpu %ums vs cpu %ums on %ux%u)",
+                            m->vk_split * 100.0f, (unsigned)t_gpu,
+                            (unsigned)t_cpu, hp->ffn, hp->hidden);
+                }
+                free(cw); free(cx); free(cy);
+            }
         } else {
             RV_ERROR("vulkan requested but unavailable; continuing on CPU");
         }
@@ -849,8 +892,6 @@ int rv_model_load(rv_model **out, const rv_model_cfg *cfg) {
 void rv_model_free(rv_model *m) {
     if (!m)
         return;
-    if (m->vk_scratch)
-        rv_aligned_free(m->vk_scratch);
     if (m->vk)
         rv_vk_destroy(m->vk);
     if (m->pool) {

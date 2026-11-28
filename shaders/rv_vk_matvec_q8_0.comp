@@ -1,0 +1,82 @@
+#version 450
+/* rivulet - Q8_0 row matvec with in-shader dequant
+ * block: 2-byte f16 scale + 32 x int8 (34 bytes, gguf layout)
+ * out[r] = sum over blocks b of d(b) * sum_{i<32} q[b*32+i] * x[b*32+i]
+ * x is F32. One invocation per (row, vec) pair. */
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Wbuf { uint w[]; };   /* raw blocks */
+layout(set = 0, binding = 1) readonly buffer Xbuf { float x[]; };
+layout(set = 0, binding = 2) buffer Ybuf  { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint cols;
+    uint row0;
+    uint row1;
+    uint nvec;
+} pc;
+
+float hf(uint hbits) {
+    /* IEEE 754 half -> float bit twiddle: sign 15, exp [14:10], man [9:0] */
+    uint sign = (hbits >> 15) & 0x1u;
+    uint exp  = (hbits >> 10) & 0x1fu;
+    uint man  = hbits & 0x3ffu;
+    uint bits;
+    if (exp == 0u) {
+        if (man == 0u) {
+            bits = sign << 31;                       /* +-0 */
+        } else {
+            /* subnormal: renormalize into float32 */
+            uint e = 0u;
+            uint m = man;
+            while ((m & 0x400u) == 0u) { m <<= 1; e++; }
+            m &= 0x3ffu;
+            bits = (sign << 31) | ((127u - 15u - e) << 23) | (m << 13);
+        }
+    } else if (exp == 31u) {
+        bits = (sign << 31) | (255u << 23) | (man << 13);   /* inf/nan */
+    } else {
+        bits = (sign << 31) | ((exp - 15u + 127u) << 23) | (man << 13);
+    }
+    return uintBitsToFloat(bits);
+}
+
+void main() {
+    uint total = (pc.row1 - pc.row0) * pc.nvec;
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= total) return;
+    uint vec = id / (pc.row1 - pc.row0);
+    uint r = pc.row0 + (id % (pc.row1 - pc.row0));
+
+    uint nb = pc.cols / 32u;              /* blocks per row */
+    uint rowBytes = r * nb * 34u;
+    uint rowx = vec * pc.cols;
+    float acc = 0.0;
+    for (uint b = 0; b < nb; b++) {
+        uint boff = rowBytes + b * 34u;
+        /* f16 scale: first 2 bytes of the block. 34 % 4 == 2, so the
+         * block start is word-aligned every other block. The 2-byte
+         * scale either sits inside one word (shift 0 or 2) or straddles
+         * two words (shift 1 or 3). */
+        uint w0 = w[boff >> 2];
+        uint s0 = (boff & 3u) * 8u;
+        uint h16;
+        if (s0 <= 16u) {
+            h16 = (w0 >> s0) & 0xffffu;
+        } else {
+            uint w1 = w[(boff >> 2) + 1u];
+            h16 = ((w0 >> s0) | (w1 << (32u - s0))) & 0xffffu;
+        }
+        float d = hf(h16);
+        /* 32 int8s start at byte boff+2 */
+        uint qoff = boff + 2u;
+        for (uint i = 0; i < 32u; i++) {
+            uint baddr = qoff + i;
+            uint word = w[baddr >> 2];
+            uint sh = (baddr & 3u) * 8u;
+            float q = float(int((word >> sh) & 0xffu) << 24 >> 24);
+            acc += d * q * x[rowx + b * 32u + i];
+        }
+    }
+    y[vec * (pc.row1 - pc.row0) + (r - pc.row0)] = acc;
+}

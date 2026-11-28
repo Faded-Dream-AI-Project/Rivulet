@@ -135,6 +135,12 @@ void rv_matvec_quant(uint32_t type,
                      const void *w_blocks, uint64_t n, uint64_t m,
                      const float *x, float *y, int nthreads);
 
+/* rows [row0,row1) only, into y+row0 (hybrid CPU half) */
+void rv_matvec_quant_range(uint32_t type,
+                           const void *w_blocks, uint64_t n, uint64_t m,
+                           const float *x, float *y,
+                           uint64_t row0, uint64_t row1, int nthreads);
+
 /* quantize a f32 row to q8_0 blocks (for f32 x quant dot products) */
 void rv_quantize_row_q8_0(const float *x, rv_q8_0_t *y, uint64_t n);
 
