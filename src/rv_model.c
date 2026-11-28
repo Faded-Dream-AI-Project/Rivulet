@@ -135,14 +135,15 @@ static int load_hparams(rv_model *m) {
         rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_k.weight", l), n), &lt->attn_k);
         rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_v.weight", l), n), &lt->attn_v);
         rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_output.weight", l), n), &lt->attn_o);
-        rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_q.bias", l), n), &lt->attn_q_bias);
-        rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_k.bias", l), n), &lt->attn_k_bias);
-        rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_v.bias", l), n), &lt->attn_v_bias);
+        /* biases are optional (qwen2 has none; llama does) */
+        tget(m, (snprintf(n, sizeof n, "blk.%u.attn_q.bias", l), n), &lt->attn_q_bias);
+        tget(m, (snprintf(n, sizeof n, "blk.%u.attn_k.bias", l), n), &lt->attn_k_bias);
+        tget(m, (snprintf(n, sizeof n, "blk.%u.attn_v.bias", l), n), &lt->attn_v_bias);
         rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.ffn_gate.weight", l), n), &lt->ffn_gate);
         rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.ffn_up.weight", l), n), &lt->ffn_up);
         rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.ffn_down.weight", l), n), &lt->ffn_down);
         if (rc != 0) {
-            RV_ERROR("layer %u missing required tensors", l);
+            RV_ERROR("layer %u missing required tensors (rc=%d)", l, rc);
             return -1;
         }
     }
@@ -278,6 +279,8 @@ static void proj_matvec(rv_model *m, const rv_tensor_info *w, const rv_tensor_in
     }
 }
 
+static const float *rv_model_forward_rest(rv_model *m, uint64_t pos);
+
 static void dbg_stats(const char *tag, const float *v, uint64_t n) {
     static int enabled = -1;
     if (enabled < 0)
@@ -310,33 +313,41 @@ static void dbg_stats(const char *tag, const float *v, uint64_t n) {
 }
 
 const float *rv_model_forward(rv_model *m, int32_t token, uint64_t pos) {
-    const rv_hparams *hp = &m->hp;
-
     /* embedding: token_embd is (hidden, vocab) row-major -> token t's
      * embedding is the contiguous slice [t*hidden, t*hidden+hidden) */
     {
         const rv_tensor_info *te = m->tok_embd;
         const void *base = rv_stream_tensor_data(m->stream, te);
         if (te->type == RV_TENSOR_F32) {
-            const float *src = (const float *)base + (uint64_t)token * hp->hidden;
-            memcpy(m->x, src, hp->hidden * sizeof(float));
+            const float *src = (const float *)base + (uint64_t)token * m->hp.hidden;
+            memcpy(m->x, src, m->hp.hidden * sizeof(float));
         } else {
-            /* dequant the contiguous blocks covering [t*h, (t+1)*h) */
             uint64_t bs, bb;
             rv_quant_shape(te->type, &bs, &bb);
-            uint64_t start = (uint64_t)token * hp->hidden;
+            uint64_t start = (uint64_t)token * m->hp.hidden;
             uint64_t blk0 = start / bs;
-            uint64_t nblk = (hp->hidden + bs - 1) / bs + 1; /* +1 covers tail if unaligned */
+            uint64_t nblk = (m->hp.hidden + bs - 1) / bs + 1;
             float tmp[1024];
             uint64_t deq_elems = nblk * bs;
             if (deq_elems > 1024)
                 deq_elems = 1024;
             rv_dequant_row(te->type, (const char *)base + blk0 * bb, tmp, deq_elems);
-            memcpy(m->x, tmp + (start % bs), hp->hidden * sizeof(float));
+            memcpy(m->x, tmp + (start % bs), m->hp.hidden * sizeof(float));
         }
-        dbg_stats("embd", m->x, hp->hidden);
+        dbg_stats("embd", m->x, m->hp.hidden);
     }
+    return rv_model_forward_rest(m, pos);
+}
 
+/* run the layer stack + logits on an externally provided hidden vector
+ * (used for multimodal embedding injection) */
+const float *rv_model_forward_embd(rv_model *m, const float *embd, uint64_t pos) {
+    memcpy(m->x, embd, m->hp.hidden * sizeof(float));
+    return rv_model_forward_rest(m, pos);
+}
+
+static const float *rv_model_forward_rest(rv_model *m, uint64_t pos) {
+    const rv_hparams *hp = &m->hp;
     const uint32_t hd = hp->head_dim;
     const uint32_t nq = hp->n_heads, nkv = hp->n_kv_heads;
 
@@ -430,6 +441,7 @@ const float *rv_model_forward(rv_model *m, int32_t token, uint64_t pos) {
     }
     return m->logits;
 }
+
 
 /* --- batched forward (prompt ingest) ----------------------------------- */
 

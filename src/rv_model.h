@@ -68,6 +68,9 @@ const float *rv_model_forward(rv_model *m, int32_t token, uint64_t pos);
 const float *rv_model_forward_batch(rv_model *m, const int32_t *tokens,
                                     uint64_t T, uint64_t pos0);
 
+/* forward with an explicit embedding vector (multimodal injection) */
+const float *rv_model_forward_embd(rv_model *m, const float *embd, uint64_t pos);
+
 /* convenience: greedy + temperature/top-k/top-p sampling */
 int32_t rv_model_sample(rv_model *m, float temp, int top_k, float top_p, uint64_t rng);
 

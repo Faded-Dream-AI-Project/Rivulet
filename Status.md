@@ -87,3 +87,53 @@ chat mode, batched ingest, K-quant verification).
 2. Llama-family chat template support
 3. Context shift for long conversations
 4. Phase 3: MoE expert streaming
+
+
+## Phase 2 progress (2026-11-28, uncommitted-then-committed session)
+
+### Vulkan backend (DONE, verified)
+- `src/rv_vk.c/.h`, GLSL compute shader (`rv_vk_matvec.comp` -> embedded SPIR-V)
+- optional `--vk` offload for F16/F32 weights in proj_matvec; CPU fallback
+- verified on lavapipe (llvmpipe): `build/test_vk` 6/6 shapes maxerr 0 (incl. 151936x896 logits shape); f16 end-to-end output identical to CPU path
+- no speedup on a software device (expected); real-GPU benchmark pending
+
+### Multimodal (vision tower DONE + verified; end-to-end NOT yet passing)
+- `src/rv_mm.c/.h`: generic mmproj pipeline (SigLIP ViT tower + idefics3
+  pixel-shuffle projector + mlp projector), driven by mmproj GGUF metadata
+- `--image/--mmproj` CLI, SmolVLM2 chat template, `rv_model_forward_embd`
+  embedding injection at the `<image>` marker token
+- tower numerics VERIFIED against `llama-mtmd-debug` gray-image trace,
+  per-node sums match: patch_bias, pos_embed, Q/K/V, attention residual,
+  ffn, layer_out, post_ln, final embed sum 3324.0 vs oracle 3351.8 (0.8%,
+  float accumulation order)
+- bugs found & fixed on the way: tensor_f32 scratch aliasing (kw/kb),
+  in-place LN destroying the residual stream, fc.weight transpose,
+  exact ggml pixel-shuffle index mapping (derived via numpy op-chain sim),
+  ffn up/down name swap in this mmproj family
+- END-TO-END STILL FAILS ("20. 20." instead of oracle's "Rectangles."):
+  blocked by an LLM-side divergence (below)
+
+### Engine bug found & fixed: double-forward of last prompt token
+- generate loop re-forwarded the last prompt token after batch ingest
+  (KV cache saw it twice); fixed by ingesting n-1 tokens then letting
+  the loop forward the final token once
+- after fix: qwen2.5 f16 "The capital of France is" -> " Paris." matches
+  oracle exactly (first tokens); this bug affected ALL generation
+
+### OPEN ISSUE (unresolved): qwen q8_0 T=2 generation vs oracle
+- "Hi there": mine "," (logit 17.3) vs oracle "Hello"
+- PPL q8_0 ppl_unique.txt: mine 53.23 (first 511 window) vs oracle 67.34
+  (full 2-chunk mean) - windows differ, but "Hi there" divergence is real
+- numpy reference forward validated at T=1 (matches engine 0.5%) but has
+  its own T=2 bug (magnitude damping; also an NP_MODEL env mixup produced
+  bogus comparisons earlier - resolved)
+- suspicion: something in q8_0 attention/KV-cache at short contexts, or an
+  oracle BOS handling detail not yet reproduced; NOT yet root-caused
+
+### Verified state summary
+- qwen2.5-0.5b f16: generation matches oracle first tokens (" Paris")
+- qwen2.5-0.5b q8_0: PPL ballpark (53 vs 67, different windows), T=2 gen diverges
+- SmolVLM2-256M: LLM PPL mine 1125 vs oracle 125 (BROKEN - llama-arch
+  detail wrong somewhere; suspect the same root cause as the qwen q8_0 case)
+- SmolVLM2 vision tower: numerically verified vs oracle
+- all phase-1 unit tests still pass

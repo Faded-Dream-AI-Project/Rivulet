@@ -9,7 +9,7 @@ LDFLAGS := -lm -lpthread
 AR      := ar
 
 SRC := src/rv_log.c src/rv_gguf.c src/rv_quants.c src/rv_pool.c \
-       src/rv_stream.c src/rv_tokenizer.c src/rv_model.c
+       src/rv_stream.c src/rv_tokenizer.c src/rv_model.c src/rv_mm.c
 
 # optional Vulkan backend; builds against a user-local ~/vk-root tree if
 # the system has no vulkan package. Runtime is optional: rv_vk_create

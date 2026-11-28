@@ -500,3 +500,13 @@ const rv_tensor_info *rv_gguf_tensor(const rv_gguf *g, const char *name) {
             return &g->tensors[i];
     return NULL;
 }
+
+const float *rv_gguf_get_f32_array(const rv_gguf *g, const char *key, uint64_t *n) {
+    const rv_gguf_kv *kv = rv_gguf_find(g, key);
+    if (!kv || kv->type != 9 || kv->arr_type != RV_GGUF_TYPE_FLOAT32 || kv->arr_n == 0) {
+        if (n) *n = 0;
+        return NULL;
+    }
+    if (n) *n = kv->arr_n;
+    return kv->arr.f32s;
+}

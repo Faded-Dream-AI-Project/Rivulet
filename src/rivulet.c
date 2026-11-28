@@ -13,6 +13,7 @@
  *   --info                   print model info and exit
  */
 #include "rv_model.h"
+#include "rv_mm.h"
 #include "rv_pool.h"
 #include "rv_log.h"
 
@@ -53,6 +54,8 @@ int main(int argc, char **argv) {
     int top_k = 0;
     bool chat_mode = false;
     bool use_vk = false;
+    const char *image_path = NULL;
+    const char *mmproj_path = NULL;
     bool info_only = false;
 
     static const struct option longopts[] = {
@@ -67,6 +70,8 @@ int main(int argc, char **argv) {
         {"top-p", required_argument, NULL, 1001},
         {"chat", no_argument, NULL, 1005},
         {"vk", no_argument, NULL, 1006},
+        {"image", required_argument, NULL, 1007},
+        {"mmproj", required_argument, NULL, 1008},
         {"perplexity", required_argument, NULL, 1002},
         {"info", no_argument, NULL, 1003},
         {"help", no_argument, NULL, 'h'},
@@ -86,6 +91,8 @@ int main(int argc, char **argv) {
         case 1001: top_p = strtof(optarg, NULL); break;
         case 1005: chat_mode = true; break;
         case 1006: use_vk = true; break;
+        case 1007: image_path = optarg; break;
+        case 1008: mmproj_path = optarg; break;
         case 1002: ppl_file = optarg; break;
         case 1003: info_only = true; break;
         case 'h':
@@ -201,9 +208,17 @@ int main(int argc, char **argv) {
             return 1;
         }
         char buf[65536];
-        int w = snprintf(buf, sizeof buf,
+        int w;
+        if (image_path) {
+            /* smollm vl template: User: {text}<image><end_of_utterance>\nAssistant: */
+            w = snprintf(buf, sizeof buf,
+                         "<|im_start|>User: %s<image><end_of_utterance>\nAssistant:",
+                         prompt);
+        } else {
+            w = snprintf(buf, sizeof buf,
                          "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n",
                          prompt);
+        }
         if (w < 0 || (size_t)w >= sizeof buf) {
             RV_ERROR("prompt too long for chat template");
             return 1;
@@ -216,20 +231,105 @@ int main(int argc, char **argv) {
         rv_tokenizer_encode(tok, def, &ids, &n_ids);
     }
 
+    if (getenv("RV_ADD_BOS") && n_ids) {
+        /* prepend BOS token (llama-cli parity test) */
+        int64_t bos = atoi(getenv("RV_BOS_ID") ? getenv("RV_BOS_ID") : "1");
+        int32_t *nid = malloc((n_ids + 1) * sizeof(int32_t));
+        nid[0] = (int32_t)bos;
+        memcpy(nid + 1, ids, n_ids * sizeof(int32_t));
+        free(ids);
+        ids = nid;
+        n_ids += 1;
+    }
+    if (getenv("RV_MM_DEBUG") && n_ids) {
+        fprintf(stderr, "[mmdbg] prompt_ids:");
+        for (uint64_t k = 0; k < n_ids; k++)
+            fprintf(stderr, " %d", ids[k]);
+        fprintf(stderr, "\n");
+    }
     uint64_t pos = 0;
-    {
-        /* batched prompt ingest: pins each layer once per chunk instead of
-         * once per token; chunks of 64 bound batch memory */
+    if (image_path) {
+        /* multimodal: encode image, splice embeddings at <image> marker */
+        if (!mmproj_path) { RV_ERROR("--image requires --mmproj"); return 1; }
+        rv_mm *mm = NULL;
+        if (rv_mm_open(&mm, mmproj_path) != 0) return 1;
+        if (rv_mm_out_dim(mm) != rv_model_hparams(m)->hidden) {
+            RV_ERROR("mmproj proj_dim %u != model hidden %u",
+                     rv_mm_out_dim(mm), rv_model_hparams(m)->hidden);
+            return 1;
+        }
+        uint32_t n_out = rv_mm_out_tokens(mm);
+        float *embd = malloc((size_t)n_out * rv_mm_out_dim(mm) * sizeof(float));
+        uint64_t t0e = rv_now_ms();
+        if (rv_mm_encode(mm, image_path, embd) != 0) return 1;
+        if (getenv("RV_MM_DEBUG")) {
+            /* print in the same condensed form as llama-mtmd-debug */
+            double s = 0;
+            for (uint32_t i = 0; i < n_out * rv_mm_out_dim(mm); i++) s += embd[i];
+            fprintf(stderr, "[mmdbg] final embd sum = %.6f (n=%u x %u)\n",
+                    s, n_out, rv_mm_out_dim(mm));
+        }
+        fprintf(stderr, "  image: %s -> %u x %u embeddings in %llu ms\n",
+                image_path, n_out, rv_mm_out_dim(mm),
+                (unsigned long long)(rv_now_ms() - t0e));
+        /* find the <image> marker token id */
+        int32_t img_id = -1;
+        for (uint32_t i = 0; i < rv_tokenizer_vocab_size(tok); i++)
+            if (strcmp(rv_tokenizer_token_text(tok, (int32_t)i), "<image>") == 0) {
+                img_id = (int32_t)i;
+                break;
+            }
+        if (img_id < 0) { RV_ERROR("no <image> token in vocab"); return 1; }
+        if (getenv("RV_MM_DEBUG")) {
+            uint64_t hits = 0;
+            for (uint64_t i = 0; i < n_ids; i++) if (ids[i] == img_id) hits++;
+            fprintf(stderr, "[mmdbg] n_ids=%llu marker_hits=%llu first_ids:", n_ids, hits);
+            for (int k = 0; k < 12 && (uint64_t)k < n_ids; k++)
+                fprintf(stderr, " %d", ids[k]);
+            fprintf(stderr, "\n");
+        }
+        /* feed: marker position gets the n_out embeddings (single-token
+         * forward; n is small) */
+        for (uint64_t i = 0; i < n_ids; i++) {
+            if (ids[i] == img_id) {
+                for (uint32_t k = 0; k < n_out; k++)
+                    if (!rv_model_forward_embd(m, embd + (size_t)k * rv_mm_out_dim(mm), pos++)) {
+                        RV_ERROR("embd forward failed");
+                        return 1;
+                    }
+            } else {
+                if (!rv_model_forward(m, ids[i], pos++)) {
+                    RV_ERROR("forward failed");
+                    return 1;
+                }
+            }
+        }
+        rv_mm_close(mm);
+        free(embd);
+    } else {
+        /* ingest all but the LAST token: the generate loop below
+         * forwards the final token itself (its logits feed the first
+         * sample). Ingesting it here too would double-process it and
+         * skew the KV cache ("... last last" instead of "... last"). */
+        if (getenv("RV_MM_DEBUG")) {
+            /* single-token ingest path (bisect vs batch) */
+            for (uint64_t i = 0; i + 1 < n_ids; i++)
+                if (!rv_model_forward(m, ids[i], pos++)) {
+                    RV_ERROR("forward failed");
+                    return 1;
+                }
+        } else {
         const uint64_t CHUNK = 64;
         uint64_t i = 0;
-        while (i < n_ids) {
-            uint64_t t = n_ids - i < CHUNK ? n_ids - i : CHUNK;
+        while (n_ids > 1 && i + 1 < n_ids) {
+            uint64_t t = n_ids - 1 - i < CHUNK ? n_ids - 1 - i : CHUNK;
             if (!rv_model_forward_batch(m, ids + i, t, pos)) {
                 RV_ERROR("batch forward failed");
                 return 1;
             }
             pos += t;
             i += t;
+        }
         }
         if (n_ids == 0)
             pos = 0;
@@ -241,6 +341,23 @@ int main(int argc, char **argv) {
     int32_t cur = n_ids ? ids[n_ids - 1] : eos;
     for (int n = 0; n < n_predict; n++) {
         const float *logits = rv_model_forward(m, cur, pos++);
+        if (n == 0 && getenv("RV_DUMP_LOGITS")) {
+            /* top-5 for comparison with numpy reference */
+            uint32_t V = rv_model_hparams(m)->vocab;
+            typedef struct { float v; uint32_t i; } P;
+            P top[6]; int nt = 0;
+            for (uint32_t i = 0; i < V; i++) {
+                float lv = logits[i];
+                int k = nt < 6 ? nt++ : (lv > top[5].v ? 5 : -1);
+                if (k < 0) continue;
+                for (; k > 0 && top[k-1].v < lv; k--) top[k] = top[k-1];
+                top[k].v = lv; top[k].i = i;
+            }
+            fprintf(stderr, "[logits] top5:");
+            for (int k = 0; k < 5 && k < nt; k++)
+                fprintf(stderr, " %u:%.4f", top[k].i, top[k].v);
+            fprintf(stderr, "\n");
+        }
         if (!logits)
             break;
         int32_t next;

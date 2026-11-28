@@ -96,6 +96,7 @@ float       rv_gguf_get_f32(const rv_gguf *g, const char *key, float def);
 bool        rv_gguf_get_bool(const rv_gguf *g, const char *key, bool def);
 
 /* array access (points into gguf-owned memory) */
+const float *rv_gguf_get_f32_array(const rv_gguf *g, const char *key, uint64_t *n);
 bool rv_gguf_get_str_array(const rv_gguf *g, const char *key,
                            const char ***out, uint64_t *n);
 bool rv_gguf_get_u32_array(const rv_gguf *g, const char *key,
