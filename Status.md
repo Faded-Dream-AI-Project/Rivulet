@@ -137,3 +137,49 @@ chat mode, batched ingest, K-quant verification).
   detail wrong somewhere; suspect the same root cause as the qwen q8_0 case)
 - SmolVLM2 vision tower: numerically verified vs oracle
 - all phase-1 unit tests still pass
+
+
+## Phase 2 COMPLETE: multimodal + rope fix (2026-11-28, session 3)
+
+### THE SMOLLM2 BUG - ROOT CAUSE FOUND
+`llama`-arch models need INTERLEAVED rope (llama.cpp `LLAMA_ROPE_TYPE_NORM`,
+original-Meta pairing (2i, 2i+1)). The engine applied neox split-halves to
+every arch because qwen2 (the phase-1 verification model) uses split-halves.
+- fix: `rope_norm()` + arch switch in `rope_apply()` (src/rv_model.c)
+- SmolVLM2-256M q8_0 PPL on ppl_unique: **1125.8 -> 93.8** (oracle 125.6
+  over its own 2-window average; windows differ)
+- generation coherent ("I hope you're having a good time! Let me know if
+  you need any help...")
+- qwen2 regression: unchanged (neox path), PPL/generation/tests all pass
+
+### MULTIMODAL END-TO-END: WORKING
+`--image` + `--mmproj` on SmolVLM2-256M: "What shapes do you see?" ->
+"rectangle" (oracle: "Rectangles."). Colors prompt -> "Red". Vision tower
+numerics previously verified per-node against llama-mtmd-debug.
+
+### Build system (user-reported failure fixed)
+- Vulkan is now build-optional: Makefile auto-detects headers (VK_ROOT=...,
+  pkg-config, ~/vk-root) and compiles `src/rv_vk_stub.c` otherwise; no
+  hardcoded absolute paths; `--vk` just logs "no backend" on CPU-only builds
+- removed all `#ifdef RV_HAVE_VK` guards from sources (stub keeps the
+  interface complete)
+- warnings fixed properly: `%llu` casts, stb_image slimmed via
+  `STBI_NO_HDR/LINEAR/GIF/PIC/PNM/PSD` + one scoped pragma for the
+  remaining third-party surface. `make -j6`: 0 warnings both paths
+- `make test`: 5/5 (quants, gguf, tokenizer roundtrip + 83-token qwen
+  vector, special tokens)
+
+### Debug tooling added during the hunt (kept, env-gated)
+- `RV_DUMP_LOGITS` (top-5 after first forward), `RV_PPL_DEBUG` (per-token
+  NLL), `RV_ADD_BOS`/`RV_BOS_ID` (BOS experiments), `RV_MM_DEBUG` (mm
+  checkpoints + single-token ingest path)
+- `scripts/np_forward.py`: standalone numpy reference forward (F16/Q8_0,
+  tied/untied, per-head rope switch) - validated against the engine
+  position-by-position; caught the rms axis bug and the rope-pairing bug
+
+### Notes for phase 3
+- vision encode is slow (~78s on 2 threads): conv2d + ViT are naive C
+  loops; SIMD or batched matmul will give ~10-50x
+- MM generation tends to answer in 1 token then `<end_of_utterance>`
+  (oracle with its full template is more verbose) - template/system-prompt
+  parity is a polish item, not a correctness one

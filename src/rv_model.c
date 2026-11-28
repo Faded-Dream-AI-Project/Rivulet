@@ -3,9 +3,7 @@
 #include "rv_quants.h"
 #include "rv_pool.h"
 #include "rv_log.h"
-#ifdef RV_HAVE_VK
 #include "rv_vk.h"
-#endif
 
 #include <math.h>
 
@@ -51,11 +49,9 @@ struct rv_model {
     uint64_t scratch_elems;
     float *scratch;
 
-#ifdef RV_HAVE_VK
-    rv_vk *vk;              /* optional compute offload */
+    rv_vk *vk;              /* optional compute offload (NULL on CPU-only builds) */
     uint64_t vk_scratch_elems;
     float *vk_scratch;      /* f32 staging for weight upload */
-#endif
 
     uint64_t peak_rss;
     int verbose;
@@ -240,6 +236,26 @@ static void rope_neox(float *v, uint32_t dim, uint64_t pos, float base) {
     }
 }
 
+/* interleaved ("norm") rope: original-llama style, pairs (2i, 2i+1).
+ * llama.cpp uses this for LLAMA_ARCH; qwen2 uses the neox split style. */
+static void rope_norm(float *v, uint32_t dim, uint64_t pos, float base) {
+    for (uint32_t i = 0; i < dim / 2; i++) {
+        float freq = powf(base, -2.0f * (float)i / (float)dim);
+        float ang = (float)pos * freq;
+        float c = cosf(ang), s = sinf(ang);
+        float x0 = v[2 * i], x1 = v[2 * i + 1];
+        v[2 * i]     = x0 * c - x1 * s;
+        v[2 * i + 1] = x0 * s + x1 * c;
+    }
+}
+
+static void rope_apply(rv_model *m, float *v, uint32_t dim, uint64_t pos) {
+    if (m->arch == RV_ARCH_LLAMA)
+        rope_norm(v, dim, pos, m->hp.rope_base);
+    else
+        rope_neox(v, dim, pos, m->hp.rope_base);
+}
+
 /* --- forward --------------------------------------------------------------- */
 
 static void proj_matvec(rv_model *m, const rv_tensor_info *w, const rv_tensor_info *bias,
@@ -367,9 +383,9 @@ static const float *rv_model_forward_rest(rv_model *m, uint64_t pos) {
 
         /* rope on q and k (neox pairing) */
         for (uint32_t h = 0; h < nq; h++)
-            rope_neox(m->q + h * hd, hd, pos, hp->rope_base);
+            rope_apply(m, m->q + h * hd, hd, pos);
         for (uint32_t h = 0; h < nkv; h++)
-            rope_neox(m->k + h * hd, hd, pos, hp->rope_base);
+            rope_apply(m, m->k + h * hd, hd, pos);
 
         /* store kv */
         float *kb = m->kv_k + l * m->kv_layer_stride_k + (uint64_t)pos * nkv * hd;
@@ -537,9 +553,9 @@ const float *rv_model_forward_batch(rv_model *m, const int32_t *tokens,
         for (uint64_t t = 0; t < T; t++) {
             uint64_t pos = pos0 + t;
             for (uint32_t h = 0; h < nq; h++)
-                rope_neox(m->bat_q + t * nq * hd + h * hd, hd, pos, hp->rope_base);
+                rope_apply(m, m->bat_q + t * nq * hd + h * hd, hd, pos);
             for (uint32_t h = 0; h < nkv; h++)
-                rope_neox(m->bat_k + t * nkv * hd + h * hd, hd, pos, hp->rope_base);
+                rope_apply(m, m->bat_k + t * nkv * hd + h * hd, hd, pos);
             float *kb = m->kv_k + l * m->kv_layer_stride_k + pos * nkv * hd;
             float *vb = m->kv_v + l * m->kv_layer_stride_v + pos * nkv * hd;
             memcpy(kb, m->bat_k + t * nkv * hd, nkv * hd * sizeof(float));
@@ -802,7 +818,6 @@ int rv_model_load(rv_model **out, const rv_model_cfg *cfg) {
     m->bat_x = m->bat_xb = m->bat_q = m->bat_k = m->bat_v = NULL;
     m->bat_g = m->bat_u = NULL;
 
-#ifdef RV_HAVE_VK
     m->vk = NULL;
     m->vk_scratch = NULL;
     m->vk_scratch_elems = 0;
@@ -816,7 +831,6 @@ int rv_model_load(rv_model **out, const rv_model_cfg *cfg) {
             RV_ERROR("vulkan requested but unavailable; continuing on CPU");
         }
     }
-#endif
 
     /* pin persistent tensors: embeddings + norms + output */
     rv_stream_pin_tensor(m->stream, m->tok_embd);
@@ -835,12 +849,10 @@ int rv_model_load(rv_model **out, const rv_model_cfg *cfg) {
 void rv_model_free(rv_model *m) {
     if (!m)
         return;
-#ifdef RV_HAVE_VK
     if (m->vk_scratch)
         rv_aligned_free(m->vk_scratch);
     if (m->vk)
         rv_vk_destroy(m->vk);
-#endif
     if (m->pool) {
         rv_pool_destroy(m->pool);
         g_rv_pool = NULL;

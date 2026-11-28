@@ -24,7 +24,26 @@
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STB_IMAGE_STATIC
+/* we only decode jpg/png/bmp from files - compile out the rest of the
+ * stb surface (hdr, gif, psd, pic, pnm, float, callbacks, threads) so
+ * most unused functions never exist. The remainder (info/16-bit
+ * variants) is third-party single-header surface we can't delete;
+ * scope a diagnostics pragma to exactly this include instead of
+ * suppressing warnings project-wide. */
+#define STBI_NO_HDR
+#define STBI_NO_LINEAR
+#define STBI_NO_GIF
+#define STBI_NO_PIC
+#define STBI_NO_PNM
+#define STBI_NO_PSD
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
 #include "stb_image.h"
+#pragma GCC diagnostic pop
+#else
+#include "stb_image.h"
+#endif
 
 #include <math.h>
 #include <stdio.h>

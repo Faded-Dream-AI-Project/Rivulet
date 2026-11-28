@@ -113,9 +113,7 @@ int main(int argc, char **argv) {
         .rss_budget_bytes = 0,
         .resident_layers = resident,
         .max_ctx = ctx,
-#ifdef RV_HAVE_VK
         .use_vk = use_vk,
-#endif
         .verbose = 1,
     };
     rv_model *m = NULL;
@@ -165,6 +163,21 @@ int main(int argc, char **argv) {
         double nll = 0;
         uint64_t counted = 0;
         uint64_t n_eval = n_ids > 512 ? 512 : n_ids;
+        int64_t off0 = 0;
+        if (getenv("RV_ADD_BOS") && n_ids) {
+            /* shift the eval window right by one: position 0 becomes
+             * BOS, predictions target ids[0..n_eval-2]... simpler:
+             * prepend BOS to ids and keep predicting pairs. */
+            int64_t bos = atoi(getenv("RV_BOS_ID") ? getenv("RV_BOS_ID") : "1");
+            int32_t *nid = malloc((n_ids + 1) * sizeof(int32_t));
+            nid[0] = (int32_t)bos;
+            memcpy(nid + 1, ids, n_ids * sizeof(int32_t));
+            free(ids);
+            ids = nid;
+            n_ids += 1;
+            off0 = 1; /* logits[i] at position i predict ids[i+1] */
+        }
+        (void)off0;
         for (uint64_t i = 0; i < n_eval; i++) {
             const float *logits = rv_model_forward(m, ids[i], i);
             if (!logits) {
@@ -181,7 +194,11 @@ int main(int argc, char **argv) {
                 double sum = 0;
                 for (uint32_t j = 0; j < hp->vocab; j++)
                     sum += exp((double)logits[j] - mx);
-                nll += -(log(exp((double)logits[next] - mx) / sum));
+                double nlli = -(log(exp((double)logits[next] - mx) / sum));
+                nll += nlli;
+                if (getenv("RV_PPL_DEBUG") && counted < 20)
+                    fprintf(stderr, "[ppl] i=%llu tok=%d nll=%.4f\n",
+                            (unsigned long long)counted, next, nlli);
                 counted++;
             }
         }
@@ -212,7 +229,7 @@ int main(int argc, char **argv) {
         if (image_path) {
             /* smollm vl template: User: {text}<image><end_of_utterance>\nAssistant: */
             w = snprintf(buf, sizeof buf,
-                         "<|im_start|>User: %s<image><end_of_utterance>\nAssistant:",
+                         "<|im_start|>User:%s<image><end_of_utterance>\nAssistant:",
                          prompt);
         } else {
             w = snprintf(buf, sizeof buf,
@@ -283,7 +300,7 @@ int main(int argc, char **argv) {
         if (getenv("RV_MM_DEBUG")) {
             uint64_t hits = 0;
             for (uint64_t i = 0; i < n_ids; i++) if (ids[i] == img_id) hits++;
-            fprintf(stderr, "[mmdbg] n_ids=%llu marker_hits=%llu first_ids:", n_ids, hits);
+            fprintf(stderr, "[mmdbg] n_ids=%llu marker_hits=%llu first_ids:", (unsigned long long)n_ids, (unsigned long long)hits);
             for (int k = 0; k < 12 && (uint64_t)k < n_ids; k++)
                 fprintf(stderr, " %d", ids[k]);
             fprintf(stderr, "\n");
