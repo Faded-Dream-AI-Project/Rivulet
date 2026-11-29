@@ -1,0 +1,47 @@
+#version 450
+/* rivulet - BF16 row matvec with in-shader decode
+ * bf16: top 16 bits of an f32. value = uintBitsToFloat(bits << 16).
+ * 2 bytes per element, cols is even in practice; handle odd tail by
+ * reading the final byte pair as u16.
+ */
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Wbuf { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer Xbuf { float x[]; };
+layout(set = 0, binding = 2) buffer Ybuf  { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint cols;
+    uint row0;
+    uint row1;
+    uint nvec;
+} pc;
+
+float bf16_at(uint addr) {
+    /* little-endian u16 at byte address addr */
+    uint word = w[addr >> 2];
+    uint sh = (addr & 3u) * 8u;
+    uint h;
+    if (sh <= 16u) {
+        h = (word >> sh) & 0xffffu;
+    } else {
+        uint w2 = w[(addr >> 2) + 1u];
+        h = ((word >> sh) | (w2 << (32u - sh))) & 0xffffu;
+    }
+    return uintBitsToFloat(h << 16);
+}
+
+void main() {
+    uint total = (pc.row1 - pc.row0) * pc.nvec;
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= total) return;
+    uint vec = id / (pc.row1 - pc.row0);
+    uint r = pc.row0 + (id % (pc.row1 - pc.row0));
+
+    uint rowBytes = r * pc.cols * 2u;
+    uint rowx = vec * pc.cols;
+    float acc = 0.0;
+    for (uint c = 0; c < pc.cols; c++)
+        acc += bf16_at(rowBytes + c * 2u) * x[rowx + c];
+    y[vec * (pc.row1 - pc.row0) + (r - pc.row0)] = acc;
+}

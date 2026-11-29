@@ -1,0 +1,89 @@
+#version 450
+/* rivulet - Q2_K row matvec with in-shader dequant
+ * block (84 bytes): scales[16] (low nibble = scale, high = min),
+ * qs[64] (2-bit quants), f16 d, f16 dmin.
+ * Per 128-element chunk (2 per block), 8 groups of 16:
+ *   group g: q base = (g%2)*16, shift = (g/2)*2,
+ *   scale/min from scales[g] (nibble pair),
+ *   y[nn + g*16 + l] = d*(sc&0xF) * ((q[l] >> shift) & 3) - dmin*(sc>>4)
+ * Correct mapping (matches fixed deq_q2_k / llama.cpp *y++).
+ */
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Wbuf { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer Xbuf { float x[]; };
+layout(set = 0, binding = 2) buffer Ybuf  { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint cols;
+    uint row0;
+    uint row1;
+    uint nvec;
+} pc;
+
+float hf(uint hbits) {
+    uint sign = (hbits >> 15) & 0x1u;
+    uint exp  = (hbits >> 10) & 0x1fu;
+    uint man  = hbits & 0x3ffu;
+    uint bits;
+    if (exp == 0u) {
+        if (man == 0u) {
+            bits = sign << 31;
+        } else {
+            uint e = 127u - 15u + 1u;
+            uint m = man;
+            while ((m & 0x400u) == 0u) { m <<= 1; e--; }
+            m &= 0x3ffu;
+            bits = (sign << 31) | (e << 23) | (m << 13);
+        }
+    } else if (exp == 31u) {
+        bits = (sign << 31) | (255u << 23) | (man << 13);
+    } else {
+        bits = (sign << 31) | ((exp - 15u + 127u) << 23) | (man << 13);
+    }
+    return uintBitsToFloat(bits);
+}
+
+float byte_at(uint addr) {
+    uint word = w[addr >> 2];
+    return float(int((word >> ((addr & 3u) * 8u)) & 0xffu));
+}
+
+void main() {
+    uint total = (pc.row1 - pc.row0) * pc.nvec;
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= total) return;
+    uint vec = id / (pc.row1 - pc.row0);
+    uint r = pc.row0 + (id % (pc.row1 - pc.row0));
+
+    uint nb = pc.cols / 256u;
+    uint rowBytes = r * nb * 84u;
+    uint rowx = vec * pc.cols;
+    float acc = 0.0;
+    for (uint b = 0; b < nb; b++) {
+        uint boff = rowBytes + b * 84u;
+        /* d at +80, dmin at +82 (both straddle-prone; 84%4=0 so
+         * boff is aligned, +80 word-aligned, +82 = high half of
+         * the same word... +80..83 = one word: d = low 16, dmin = high 16 */
+        uint wlast = w[(boff + 80u) >> 2];
+        float d  = hf(wlast & 0xffffu);
+        float dmin = hf(wlast >> 16);
+
+        /* scales[16] at +0, qs[64] at +16 */
+        for (uint nn = 0; nn < 256u; nn += 128u) {
+            uint qbase = boff + 16u + (nn / 128u) * 32u;  /* qs chunk per 128 */
+            for (uint g = 0; g < 8u; g++) {
+                uint scb = uint(byte_at(boff + (nn / 128u) * 8u + g));
+                float dl = d * (scb & 0xFu);
+                float ml = dmin * (scb >> 4);
+                uint qb = qbase + (g % 2u) * 16u;
+                uint shift = (g / 2u) * 2u;
+                for (uint l = 0; l < 16u; l++) {
+                    float qv = float(int((uint(byte_at(qb + l)) >> shift) & 3u));
+                    acc += (dl * qv - ml) * x[rowx + b * 256u + nn + g * 16u + l];
+                }
+            }
+        }
+    }
+    y[vec * (pc.row1 - pc.row0) + (r - pc.row0)] = acc;
+}

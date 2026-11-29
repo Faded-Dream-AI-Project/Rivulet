@@ -94,7 +94,8 @@ struct rv_vk {
 
     /* one pipeline per weight type */
     VkPipeline pipe_f32, pipe_f16, pipe_q8_0, pipe_q4_0, pipe_q4_k,
-               pipe_q5_0, pipe_q6_k;
+               pipe_q5_0, pipe_q6_k, pipe_q4_1, pipe_q5_1, pipe_bf16,
+               pipe_q2_k, pipe_q3_k, pipe_q5_k;
     VkPipelineLayout playout;
     VkDescriptorSetLayout dsl;
     VkDescriptorPool dpool;
@@ -459,6 +460,18 @@ rv_vk *rv_vk_create(int verbose) {
                "q5_0 pipeline");
     VKCHK_GOTO(make_pipeline(v, rv_vk_matvec_q6_k_spv, rv_vk_matvec_q6_k_spv_len, &v->pipe_q6_k),
                "q6_k pipeline");
+    VKCHK_GOTO(make_pipeline(v, rv_vk_matvec_q4_1_spv, rv_vk_matvec_q4_1_spv_len, &v->pipe_q4_1),
+               "q4_1 pipeline");
+    VKCHK_GOTO(make_pipeline(v, rv_vk_matvec_q5_1_spv, rv_vk_matvec_q5_1_spv_len, &v->pipe_q5_1),
+               "q5_1 pipeline");
+    VKCHK_GOTO(make_pipeline(v, rv_vk_matvec_bf16_spv, rv_vk_matvec_bf16_spv_len, &v->pipe_bf16),
+               "bf16 pipeline");
+    VKCHK_GOTO(make_pipeline(v, rv_vk_matvec_q2_k_spv, rv_vk_matvec_q2_k_spv_len, &v->pipe_q2_k),
+               "q2_k pipeline");
+    VKCHK_GOTO(make_pipeline(v, rv_vk_matvec_q3_k_spv, rv_vk_matvec_q3_k_spv_len, &v->pipe_q3_k),
+               "q3_k pipeline");
+    VKCHK_GOTO(make_pipeline(v, rv_vk_matvec_q5_k_spv, rv_vk_matvec_q5_k_spv_len, &v->pipe_q5_k),
+               "q5_k pipeline");
 
     VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VKCHK_GOTO(vkCreateFence(v->dev, &fci, NULL, &v->fence), "fence");
@@ -556,6 +569,12 @@ void rv_vk_destroy(rv_vk *vk) {
     if (vk->pipe_q4_k) vkDestroyPipeline(vk->dev, vk->pipe_q4_k, NULL);
     if (vk->pipe_q5_0) vkDestroyPipeline(vk->dev, vk->pipe_q5_0, NULL);
     if (vk->pipe_q6_k) vkDestroyPipeline(vk->dev, vk->pipe_q6_k, NULL);
+    if (vk->pipe_q4_1) vkDestroyPipeline(vk->dev, vk->pipe_q4_1, NULL);
+    if (vk->pipe_q5_1) vkDestroyPipeline(vk->dev, vk->pipe_q5_1, NULL);
+    if (vk->pipe_bf16) vkDestroyPipeline(vk->dev, vk->pipe_bf16, NULL);
+    if (vk->pipe_q2_k) vkDestroyPipeline(vk->dev, vk->pipe_q2_k, NULL);
+    if (vk->pipe_q3_k) vkDestroyPipeline(vk->dev, vk->pipe_q3_k, NULL);
+    if (vk->pipe_q5_k) vkDestroyPipeline(vk->dev, vk->pipe_q5_k, NULL);
     if (vk->playout) vkDestroyPipelineLayout(vk->dev, vk->playout, NULL);
     if (vk->dpool) vkDestroyDescriptorPool(vk->dev, vk->dpool, NULL);
     if (vk->dsl) vkDestroyDescriptorSetLayout(vk->dev, vk->dsl, NULL);
@@ -897,6 +916,12 @@ static VkPipeline pipe_for(rv_vk *v, int type) {
     case RV_TENSOR_Q4_K: return v->pipe_q4_k;
     case RV_TENSOR_Q5_0: return v->pipe_q5_0;
     case RV_TENSOR_Q6_K: return v->pipe_q6_k;
+    case RV_TENSOR_Q4_1: return v->pipe_q4_1;
+    case RV_TENSOR_Q5_1: return v->pipe_q5_1;
+    case RV_TENSOR_BF16: return v->pipe_bf16;
+    case RV_TENSOR_Q2_K: return v->pipe_q2_k;
+    case RV_TENSOR_Q3_K: return v->pipe_q3_k;
+    case RV_TENSOR_Q5_K: return v->pipe_q5_k;
     default: return VK_NULL_HANDLE;
     }
 }
@@ -926,6 +951,12 @@ static uint64_t wbytes_for(int type, uint64_t rows, uint64_t cols) {
     case RV_TENSOR_Q4_K: return rows * (cols / 256) * 144;
     case RV_TENSOR_Q5_0: return rows * (cols / 32) * 22;
     case RV_TENSOR_Q6_K: return rows * (cols / 256) * 210;
+    case RV_TENSOR_Q4_1: return rows * (cols / 32) * 20;
+    case RV_TENSOR_Q5_1: return rows * (cols / 32) * 24;
+    case RV_TENSOR_BF16: return rows * cols * 2;
+    case RV_TENSOR_Q2_K: return rows * (cols / 256) * 84;
+    case RV_TENSOR_Q3_K: return rows * (cols / 256) * 110;
+    case RV_TENSOR_Q5_K: return rows * (cols / 256) * 176;
     default: return 0;
     }
 }

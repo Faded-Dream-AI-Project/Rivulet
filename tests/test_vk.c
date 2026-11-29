@@ -680,6 +680,115 @@ int main(void) {
         free(blocks); free(deq); free(xq); free(refq); free(outq);
     }
 
+    /* ---- generic block-type tester: random bytes vs rv_dequant_row ---- */
+    {
+        struct { int type; uint64_t bsz; const char *nm; uint32_t hdr; } ts[] = {
+            {RV_TENSOR_Q4_1, 20, "q4_1", 0},
+            {RV_TENSOR_Q5_1, 24, "q5_1", 0},
+            {RV_TENSOR_Q2_K, 84, "q2_k", 1},
+            {RV_TENSOR_Q3_K, 110, "q3_k", 1},
+            {RV_TENSOR_Q5_K, 176, "q5_k", 1},
+        };
+        for (size_t ti = 0; ti < sizeof ts / sizeof ts[0]; ti++) {
+            uint64_t ncols = ts[ti].hdr ? 512u : 96u;   /* 2 super-blocks or 3 blocks */
+            uint64_t nb = ts[ti].hdr ? ncols / 256 : ncols / 32;
+            uint64_t nrows = 32;
+            unsigned char *blocks = malloc(nrows * nb * ts[ti].bsz);
+            float *deq = malloc(nrows * ncols * 4);
+            float *xq = malloc(ncols * 4), *ref = malloc(nrows * 4), *out = malloc(nrows * 4);
+            for (uint64_t i = 0; i < nrows * nb * ts[ti].bsz; i++)
+                blocks[i] = rand() & 0xff;
+            /* keep f16 scales sane: overwrite the d/dmin f16 fields with
+             * small normal halves (bit pattern 0x0000-0x3c00 range) */
+            for (uint64_t r = 0; r < nrows; r++) {
+                for (uint64_t b = 0; b < nb; b++) {
+                    unsigned char *blk = blocks + (r * nb + b) * ts[ti].bsz;
+                    uint16_t h = 0x0f00 + (rand() & 0xff);   /* ~0.001-0.03 */
+                    if (ts[ti].type == RV_TENSOR_Q4_1) {
+                        memcpy(blk, &h, 2);
+                        memcpy(blk + 2, &h, 2);
+                    } else if (ts[ti].type == RV_TENSOR_Q5_1) {
+                        memcpy(blk, &h, 2);
+                        memcpy(blk + 2, &h, 2);
+                    } else if (ts[ti].type == RV_TENSOR_Q2_K) {
+                        memcpy(blk + 80, &h, 2);
+                        memcpy(blk + 82, &h, 2);
+                    } else if (ts[ti].type == RV_TENSOR_Q3_K) {
+                        memcpy(blk + 108, &h, 2);
+                        if (getenv("Q3K_ZERO_HMASK"))
+                            memset(blk, 0, 32);   /* hmask all clear: off always 4 */
+                        if (getenv("Q3K_ONES_HMASK"))
+                            memset(blk, 0xff, 32);/* all bits set: off always 0 */
+                    } else if (ts[ti].type == RV_TENSOR_Q5_K) {
+                        memcpy(blk, &h, 2);
+                        memcpy(blk + 2, &h, 2);
+                    }
+                }
+            }
+            for (uint64_t i = 0; i < ncols; i++) xq[i] = (float)(rand() % 2000 - 1000) / 1000.0f;
+            for (uint64_t r = 0; r < nrows; r++)
+                rv_dequant_row(ts[ti].type, blocks + r * nb * ts[ti].bsz, deq + r * ncols, ncols);
+            for (uint64_t r = 0; r < nrows; r++) {
+                float acc = 0;
+                for (uint64_t c = 0; c < ncols; c++) acc += deq[r * ncols + c] * xq[c];
+                ref[r] = acc;
+            }
+            int rc = rv_vk_matvec_typed(vk, ts[ti].type, blocks, nrows, ncols, xq, out, 1);
+            double maxerr = 0;
+            if (rc == 0)
+                for (uint64_t r = 0; r < nrows; r++) {
+                    double e = fabs((double)out[r] - (double)ref[r]);
+                    if (e > maxerr) maxerr = e;
+                    if (e > 1e-3 && ts[ti].type == RV_TENSOR_Q3_K)
+                        printf("  q3_k row %llu: out %.4f ref %.4f (err %.4g)\n",
+                               (unsigned long long)r, out[r], ref[r], e);
+                }
+            int ok = rc == 0 && maxerr < 5e-3;
+            printf("%s typed %llux%llu: rc=%d maxerr %.6g %s\n", ts[ti].nm,
+                   (unsigned long long)nrows, (unsigned long long)ncols, rc, maxerr,
+                   ok ? "OK" : "FAIL");
+            if (!ok) fails++;
+            free(blocks); free(deq); free(xq); free(ref); free(out);
+        }
+    }
+
+    /* BF16: f32 upper half; compare against f32 bits */
+    {
+        uint64_t nrows = 32, ncols = 96;
+        uint16_t *blocks = malloc(nrows * ncols * 2);
+        float *xq = malloc(ncols * 4), *ref = malloc(nrows * 4), *out = malloc(nrows * 4);
+        for (uint64_t i = 0; i < nrows * ncols; i++) {
+            float v = (float)(rand() % 2000 - 1000) / 997.0f;
+            uint32_t bits;
+            memcpy(&bits, &v, 4);
+            blocks[i] = (uint16_t)(bits >> 16);
+        }
+        for (uint64_t i = 0; i < ncols; i++) xq[i] = (float)(rand() % 2000 - 1000) / 1000.0f;
+        for (uint64_t r = 0; r < nrows; r++) {
+            float acc = 0;
+            for (uint64_t c = 0; c < ncols; c++) {
+                uint32_t bits = (uint32_t)blocks[r * ncols + c] << 16;
+                float v;
+                memcpy(&v, &bits, 4);
+                acc += v * xq[c];
+            }
+            ref[r] = acc;
+        }
+        int rc = rv_vk_matvec_typed(vk, RV_TENSOR_BF16, blocks, nrows, ncols, xq, out, 1);
+        double maxerr = 0;
+        if (rc == 0)
+            for (uint64_t r = 0; r < nrows; r++) {
+                double e = fabs((double)out[r] - (double)ref[r]);
+                if (e > maxerr) maxerr = e;
+            }
+        int ok = rc == 0 && maxerr < 1e-3;
+        printf("bf16 typed %llux%llu: rc=%d maxerr %.6g %s\n",
+               (unsigned long long)nrows, (unsigned long long)ncols, rc, maxerr,
+               ok ? "OK" : "FAIL");
+        if (!ok) fails++;
+        free(blocks); free(xq); free(ref); free(out);
+    }
+
     rv_vk_destroy(vk);
     printf(fails ? "TEST_VK: FAIL\n" : "TEST_VK: OK\n");
     return fails ? 1 : 0;

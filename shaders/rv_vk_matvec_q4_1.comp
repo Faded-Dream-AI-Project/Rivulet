@@ -1,0 +1,92 @@
+#version 450
+/* rivulet - Q4_1 row matvec with in-shader dequant
+ * block (20 bytes): f16 scale d, f16 min m, qs[16] packed nibbles.
+ *   element j (0..15):  d * (qs[j] & 0x0F) + m
+ *   element j+16:       d * (qs[j] >> 4)   + m
+ * Matches deq_q4_1 in rv_quants.c.
+ */
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Wbuf { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer Xbuf { float x[]; };
+layout(set = 0, binding = 2) buffer Ybuf  { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint cols;
+    uint row0;
+    uint row1;
+    uint nvec;
+} pc;
+
+float hf(uint hbits) {
+    uint sign = (hbits >> 15) & 0x1u;
+    uint exp  = (hbits >> 10) & 0x1fu;
+    uint man  = hbits & 0x3ffu;
+    uint bits;
+    if (exp == 0u) {
+        if (man == 0u) {
+            bits = sign << 31;
+        } else {
+            uint e = 127u - 15u + 1u;
+            uint m = man;
+            while ((m & 0x400u) == 0u) { m <<= 1; e--; }
+            m &= 0x3ffu;
+            bits = (sign << 31) | (e << 23) | (m << 13);
+        }
+    } else if (exp == 31u) {
+        bits = (sign << 31) | (255u << 23) | (man << 13);
+    } else {
+        bits = (sign << 31) | ((exp - 15u + 127u) << 23) | (man << 13);
+    }
+    return uintBitsToFloat(bits);
+}
+
+void main() {
+    uint total = (pc.row1 - pc.row0) * pc.nvec;
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= total) return;
+    uint vec = id / (pc.row1 - pc.row0);
+    uint r = pc.row0 + (id % (pc.row1 - pc.row0));
+
+    uint nb = pc.cols / 32u;
+    uint rowBytes = r * nb * 20u;
+    uint rowx = vec * pc.cols;
+    float acc = 0.0;
+    for (uint b = 0; b < nb; b++) {
+        uint boff = rowBytes + b * 20u;
+        /* f16 d at +0 and f16 m at +2 (both may straddle words) */
+        uint w0 = w[boff >> 2];
+        uint s0 = (boff & 3u) * 8u;
+        uint h_d, h_m;
+        if (s0 <= 16u) {
+            h_d = (w0 >> s0) & 0xffffu;
+            if (s0 == 16u) {
+                uint w1 = w[(boff >> 2) + 1u];
+                h_m = w1 & 0xffffu;
+            } else {
+                h_m = (w0 >> (s0 + 16u)) & 0xffffu;
+            }
+        } else {
+            uint w1 = w[(boff >> 2) + 1u];
+            h_d = ((w0 >> s0) | (w1 << (32u - s0))) & 0xffffu;
+            h_m = (w1 >> (32u - s0 + 0u)) & 0xffffu;
+            if (s0 > 16u) {
+                /* m straddles w1/w2: low (s0-16) bits in w1 high part */
+                uint w2 = w[(boff >> 2) + 2u];
+                h_m = ((w1 >> (48u - s0)) | (w2 << (s0 - 16u))) & 0xffffu;
+            }
+        }
+        float d = hf(h_d);
+        float mm = hf(h_m);
+        /* qs: 16 bytes at +4 (word-aligned only if boff%4==0) */
+        uint qsoff = boff + 4u;
+        for (uint j = 0; j < 16u; j++) {
+            uint qw = w[(qsoff + j) >> 2];
+            uint sh = ((qsoff + j) & 3u) * 8u;
+            uint p = (qw >> sh) & 0xffu;
+            acc += (d * float(p & 0x0fu) + mm) * x[rowx + b * 32u + j];
+            acc += (d * float(p >> 4u) + mm) * x[rowx + b * 32u + 16u + j];
+        }
+    }
+    y[vec * (pc.row1 - pc.row0) + (r - pc.row0)] = acc;
+}

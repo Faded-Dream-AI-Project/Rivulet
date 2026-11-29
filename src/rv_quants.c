@@ -201,11 +201,11 @@ static void deq_q2_k(const void *blocks, float *dst, uint64_t n) {
                 uint8_t sc = x[i].scales[is++];
                 float dl = d * (sc & 0xF), ml = min * (sc >> 4);
                 for (int l = 0; l < 16; l++)
-                    y[nn + l] = dl * ((q[l] >> shift) & 3) - ml;
+                    y[nn + j*32 + l] = dl * ((q[l] >> shift) & 3) - ml;
                 sc = x[i].scales[is++];
                 dl = d * (sc & 0xF); ml = min * (sc >> 4);
                 for (int l = 0; l < 16; l++)
-                    y[nn + 16 + l] = dl * ((q[l+16] >> shift) & 3) - ml;
+                    y[nn + j*32 + 16 + l] = dl * ((q[l+16] >> shift) & 3) - ml;
                 shift += 2;
             }
             q += 32;
@@ -240,11 +240,12 @@ static void deq_q3_k(const void *blocks, float *dst, uint64_t n) {
             for (int j = 0; j < 4; j++) {
                 float dl = d_all * (scales[is++] - 32);
                 for (int l = 0; l < 16; l++)
-                    y[nn + l] = dl * ((int8_t)((q[l] >> shift) & 3) - ((hm[l] & m) ? 0 : 4));
+                    y[nn + j*32 + l] = dl * ((int8_t)((q[l] >> shift) & 3) - ((hm[l] & m) ? 0 : 4));
                 dl = d_all * (scales[is++] - 32);
                 for (int l = 0; l < 16; l++)
-                    y[nn + 16 + l] = dl * ((int8_t)((q[l+16] >> shift) & 3) - ((hm[l+16] & m) ? 0 : 4));
+                    y[nn + j*32 + 16 + l] = dl * ((int8_t)((q[l+16] >> shift) & 3) - ((hm[l+16] & m) ? 0 : 4));
                 shift += 2;
+                m <<= 1;
                 m <<= 1;
             }
             q += 32;
@@ -354,6 +355,12 @@ void rv_dequant_row(uint32_t type, const void *blocks, float *dst, uint64_t n) {
 /* ============ q8_0 quantization of activations ======================== */
 
 void rv_quantize_row_q8_0(const float *x, rv_q8_0_t *y, uint64_t n) {
+    /* llama.cpp semantics (quantize_row_q8_0_ref): the inverse
+     * scale comes from the F32 d BEFORE the f16 rounding; the f16
+     * d is stored as-is. Matching this exactly keeps our int8 dot
+     * path bit-compatible with the oracle (quantizing with the
+     * f16-rounded d instead made every activation block differ
+     * slightly from llama.cpp and inflated NLL vs the oracle). */
     uint64_t nb = n / 32;
     for (uint64_t i = 0; i < nb; i++) {
         float amax = 0;
@@ -363,10 +370,8 @@ void rv_quantize_row_q8_0(const float *x, rv_q8_0_t *y, uint64_t n) {
                 amax = v;
         }
         float d = amax / 127.0f;
-        uint16_t dh = rv_f32_to_f16(d);
-        y[i].d = dh;
-        float dr = rv_f16_to_f32(dh);
-        float id = dr != 0 ? 1.0f / dr : 0.0f;
+        float id = d ? 1.0f / d : 0.0f;
+        y[i].d = rv_f32_to_f16(d);
         for (int j = 0; j < 32; j++) {
             float v = x[i * 32 + j] * id;
             int q = (int)lrintf(v);

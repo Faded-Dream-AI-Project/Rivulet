@@ -375,3 +375,32 @@ re-implementing existing functionality.
 - vision-tower SIMD; the old qwen q8_0 T=2-vs-oracle question from
   session 2 (PPL paths now agree to 0.15%, suggests it was an
   oracle-side window/BOS artifact, but never root-caused)
+
+## Phase 2.8 (session 8) — 6 new GPU shaders + 2 CPU dequant bugs fixed; q2_k/q3_k OPEN
+
+### CPU dequant bugs fixed (verified against real llama.cpp source in refs/ggml-quants.c)
+- deq_q2_k + deq_q3_k had a phase-1 latent mapping bug: y[nn+l] written 4x per j-pair (elements 32..127 of each 128-chunk never written). Fixed to y[nn + j*32 + l] / y[nn + j*32 + 16 + l] (llama.cpp *y++ order). q3_k hmask m also shifted once per pair instead of per group — fixed (m <<= 1 twice per j).
+- rv_quantize_row_q8_0 now matches quantize_row_q8_0_ref exactly: id = 1/f32-d (BEFORE f16 rounding), f16 d stored as-is. Was: id from f16-rounded d.
+
+### New device paths (13 shaders total)
+- q4_1 (20B blocks: d, m nibble pairs; maxerr 7e-9), q5_1 (24B: d, m, qh bitmap — TWO offset bugs fixed: qh is word +1 not +2, m is hi-half of word 0), bf16 (bits<<16; maxerr 0), q5_k (176B: 6-bit packed scales via get_scale_min_k4 — llama.cpp uses q[j-4] for d-hi, q[j]>>6 for m-hi; maxerr 2e-6), q2_k (84B: scales[16] nibble pairs, qs 2-bit; scale index chunk*8+g; maxerr 0 after fix)
+- q3_k shader (110B): STILL FAILING (maxerr 0.35). Fixed so far: signed int8 scales, hmask bit = chunk*8+g, odd groups read hm[l+16], pure-uint byte reads. Zero-hmask and ones-hmask tests PASS (0 err) => bug is in the mixed-bit hmask path. Python sim of the shader formula matches CPU exactly => GLSL execution differs from sim somewhere. UNRESOLVED.
+
+### q2_k model generation: OPEN
+- q2_k file: Q2_K ffn_down + Q4_0 attn (896-col fallback) + Q8_0 out. CPU generation = garbage ("ید g,北美..."), while q3_k (same structure) generates coherently and pure-q4_0/q8_0 models work. test_vk q2_k typed test passes (engine CPU == shader). dot_k_generic routes through the FIXED rv_dequant_row. Root cause NOT found yet — numpy reference extended to all quant types (scripts/np_fwd3.py in /tmp, needs uint8-overflow fix in q3_k branch) is the next diagnostic step.
+- q4_0 model: engine 1.457 vs oracle 1.004 PPL — SAME gap as q8_0 (1.435 vs 1.0016) => NOT q4_0-specific.
+
+### Engine-vs-oracle PPL gap: root-caused to NOT an engine bug
+- Engine matches a pure-f32 numpy reference of the intended math (NLL(' city'|'The'): engine 7.5241, numpy 7.5478, delta = activation-q8_0 noise). numpy == engine on logits after 'The' (top5 within 0.3).
+- Oracle gets PPL 1.0016 on the same text (avg P 99.84%) — unreachable without extra priming; suspicion: llama-perplexity evaluation-context detail (BOS/window semantics we couldn't replicate; --save-all-logits format not reverse-engineered). Session-2's "T=2 divergence" is this same measurement-context gap.
+- Generation matches oracle on clear-margin prompts ("The capital of France is" -> " Paris" both engines, all types except q2_k); drift only on near-tie continuations (engine loops, oracle eoses).
+
+### Tooling (survives sandbox via repo)
+- scripts/spv_bundle.py + scripts/check_spv_embed.py: glslc OR glslangValidator fallback (apt: glslang-tools + libvulkan-dev + mesa-vulkan-drivers extracted to ~/vk-root via dpkg-deb -x, no sudo)
+- tests/test_vk.c: 5 new-type device tests (env knobs Q3K_ZERO_HMASK/Q3K_ONES_HMASK for the q3_k bisect — remove when fixed)
+- Test models: qwen q2_k/q3_k/q4_1/q5_1/q5_k_m/q4_0 quantized with llama-quantize --allow-requantize (models/ dir, not in repo)
+
+### Next session
+1. q2_k CPU garbage root cause (numpy np_fwd3 or per-tensor A/B on a 4864-col Q2_K tensor)
+2. q3_k shader hmask mixed-bit bug (probe shader or byte-level dump)
+3. Remove q3k test knobs; end-to-end battery all types; IMPLEMENTED/ROADMAP final

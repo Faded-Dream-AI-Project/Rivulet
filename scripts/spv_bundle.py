@@ -7,16 +7,32 @@ checked in so a plain `make` without glslc still builds.
 import subprocess
 import sys
 import os
+import shutil
 
 def main():
     if len(sys.argv) < 3:
         print("usage: spv_bundle.py OUT.h shader.comp [...]", file=sys.stderr)
         return 1
     out, shaders = sys.argv[1], sys.argv[2:]
+    glslc = shutil.which("glslc")
+    glslang = shutil.which("glslangValidator")
     chunks = []
     for sh in shaders:
-        r = subprocess.run(["glslc", "--target-env=vulkan1.1", "-O", sh, "-o", "-"],
-                           capture_output=True)
+        if glslc:
+            r = subprocess.run([glslc, "--target-env=vulkan1.1", "-O", sh, "-o", "-"],
+                               capture_output=True)
+        elif glslang:
+            # glslangValidator: -V = SPIR-V, --vn keeps names out; outputs to file
+            tmp = out + ".tmp.spv"
+            r = subprocess.run([glslang, "-V", "--target-env", "vulkan1.1", "-o", tmp, sh],
+                               capture_output=True)
+            if r.returncode == 0:
+                with open(tmp, "rb") as f:
+                    r = subprocess.CompletedProcess([], 0, f.read(), b"")
+                os.remove(tmp)
+        else:
+            print("no glslc or glslangValidator found", file=sys.stderr)
+            return 1
         if r.returncode != 0:
             print(r.stderr.decode(), file=sys.stderr)
             return 1

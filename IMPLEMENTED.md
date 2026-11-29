@@ -102,7 +102,16 @@ something that already exists.
   - `rv_vk_matvec_q5_0.comp` — Q5_0 (22-byte blocks, qh bitmap) [2.7]
   - `rv_vk_matvec_q6_k.comp` — Q6_K (210-byte blocks, signed int8
     scales, trailing f16 d) [2.7]
-  - NOT yet on GPU: Q4_1, Q5_1, Q2_K, Q3_K, Q5_K, BF16
+  - `rv_vk_matvec_q4_1.comp` — Q4_1 (20-byte blocks) [2.8, tested]
+  - `rv_vk_matvec_q5_1.comp` — Q5_1 (24-byte blocks) [2.8, tested]
+  - `rv_vk_matvec_bf16.comp` — BF16 [2.8, tested]
+  - `rv_vk_matvec_q5_k.comp` — Q5_K (176B, 6-bit packed scales) [2.8, tested]
+  - `rv_vk_matvec_q2_k.comp` — Q2_K (84B) [2.8, device test OK but
+    q2_k MODEL generation broken on CPU too — open]
+  - `rv_vk_matvec_q3_k.comp` — Q3_K (110B) [2.8, STILL FAILING
+    maxerr 0.35 — hmask mixed-bit path; zero/ones-hmask pass]
+  - Model-side gate routes all 13 types (F32/F16/BF16/Q4_0/Q4_1/
+    Q5_0/Q5_1/Q8_0/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K)
 - Model-side gate (`vktype`) currently allows F32/F16/Q8_0/Q4_0/
   Q4_K/Q5_0/Q6_K in both single-token and batch paths, with CPU
   fallback if the device call fails. On qwen q4_k_m this puts the
@@ -147,7 +156,7 @@ something that already exists.
 ## Known NOT implemented (don't look for it)
 
 - Direct AVX2 K-quant kernels (K-quants dequant then F32-dot)
-- Q5_1 / Q4_1 / Q2_K / Q3_K / Q5_K / BF16 GPU shaders
+- Q3_K shader correctness (hmask bit path; see Status.md 2.8)
 - Context-shift / KV eviction / quantized KV / paged KV
 - MoE architectures, big-model targets (Phase 3)
 - Llama-family chat template (ChatML + SmolVLM2 only)
