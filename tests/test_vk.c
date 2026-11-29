@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
+#include <string.h>
 #include <time.h>
 
 static uint16_t t_f32_to_f16(float f) {
@@ -239,6 +240,288 @@ int main(void) {
         rc = rv_vk_matvec_typed(vk, RV_TENSOR_F32, w3, 1, 2, xx2, &oo3, 1);
         printf("f32 micro: rc=%d out=%.4f (expect 1.5)\n", rc, oo3);
         if (rc != 0 || fabs(oo3 - 1.5f) > 1e-3) fails++;
+    }
+
+    /* Q4_0: quantize random rows to 18-byte blocks, compare GPU */
+    {
+        uint64_t nrows = 48, ncols = 96;
+        uint64_t nb = ncols / 32;
+        rv_q4_0_t *blocks = malloc(nrows * nb * sizeof(rv_q4_0_t));
+        float *Wf = malloc(nrows * ncols * 4);
+        float *xq = malloc(ncols * 4), *refq = malloc(nrows * 4), *outq = malloc(nrows * 4);
+        for (uint64_t i = 0; i < nrows * ncols; i++)
+            Wf[i] = (float)(rand() % 2000 - 1000) / 1000.0f;
+        for (uint64_t r = 0; r < nrows; r++) {
+            for (uint64_t b = 0; b < nb; b++) {
+                const float *xr = Wf + r * ncols + b * 32;
+                float amax = 0;
+                for (int i = 0; i < 32; i++)
+                    if (fabsf(xr[i]) > amax) amax = fabsf(xr[i]);
+                float d = amax / 8.0f;
+                if (d == 0) d = 1e-10f;
+                float id = 1.0f / d;
+                blocks[r * nb + b].d = t_f32_to_f16(d);
+                for (int i = 0; i < 16; i++) {
+                    int q0 = (int)roundf(xr[i] * id) + 8;
+                    int q1 = (int)roundf(xr[16 + i] * id) + 8;
+                    q0 = q0 < 0 ? 0 : (q0 > 15 ? 15 : q0);
+                    q1 = q1 < 0 ? 0 : (q1 > 15 ? 15 : q1);
+                    blocks[r * nb + b].qs[i] = (uint8_t)(q0 | (q1 << 4));
+                }
+            }
+        }
+        for (uint64_t i = 0; i < ncols; i++) xq[i] = (float)(rand() % 2000 - 1000) / 1000.0f;
+        for (uint64_t r = 0; r < nrows; r++) {
+            float acc = 0;
+            for (uint64_t b = 0; b < nb; b++) {
+                float d = rv_f16_to_f32(blocks[r * nb + b].d);
+                for (int j = 0; j < 16; j++) {
+                    acc += d * ((blocks[r * nb + b].qs[j] & 0x0F) - 8) * xq[b * 32 + j];
+                    acc += d * ((blocks[r * nb + b].qs[j] >> 4) - 8) * xq[b * 32 + 16 + j];
+                }
+            }
+            refq[r] = acc;
+        }
+        if (rv_vk_matvec_typed(vk, RV_TENSOR_Q4_0, blocks, nrows, ncols, xq, outq, 1) != 0) {
+            printf("q4_0 typed: call failed\n"); fails++;
+        } else {
+            double maxerr = 0;
+            for (uint64_t r = 0; r < nrows; r++)
+                if (fabs((double)outq[r] - (double)refq[r]) > maxerr)
+                    maxerr = fabs((double)outq[r] - (double)refq[r]);
+            int ok = maxerr < 1e-2;
+            printf("q4_0 typed %llux%llu: maxerr %.6g %s\n",
+                   (unsigned long long)nrows, (unsigned long long)ncols, maxerr,
+                   ok ? "OK" : "FAIL");
+            if (!ok) fails++;
+        }
+        free(blocks); free(Wf); free(xq); free(refq); free(outq);
+    }
+
+    /* Q4_K: use the CPU dequantizer as reference over random blocks */
+    {
+        uint64_t nrows = 32, ncols = 512;    /* 2 super-blocks per row */
+        uint64_t nb = ncols / 256;
+        rv_q4_k_t *blocks = malloc(nrows * nb * sizeof(rv_q4_k_t));
+        float *deq = malloc(nrows * ncols * 4);
+        float *xq = malloc(ncols * 4), *refq = malloc(nrows * 4), *outq = malloc(nrows * 4);
+        for (uint64_t i = 0; i < nrows * nb; i++) {
+            for (size_t k = 0; k < sizeof(rv_q4_k_t); k++)
+                ((unsigned char *)blocks)[i * sizeof(rv_q4_k_t) + k] = rand() & 0xff;
+            /* keep d/dmin small so values stay sane */
+            blocks[i].d = t_f32_to_f16((rand() % 100) / 10000.0f);
+            blocks[i].dmin = t_f32_to_f16((rand() % 100) / 10000.0f);
+        }
+        for (uint64_t i = 0; i < ncols; i++) xq[i] = (float)(rand() % 2000 - 1000) / 1000.0f;
+        for (uint64_t r = 0; r < nrows; r++)
+            rv_dequant_row(RV_TENSOR_Q4_K, blocks + r * nb, deq + r * ncols, ncols);
+        for (uint64_t r = 0; r < nrows; r++) {
+            float acc = 0;
+            for (uint64_t c = 0; c < ncols; c++) acc += deq[r * ncols + c] * xq[c];
+            refq[r] = acc;
+        }
+        if (rv_vk_matvec_typed(vk, RV_TENSOR_Q4_K, blocks, nrows, ncols, xq, outq, 1) != 0) {
+            printf("q4_k typed: call failed\n"); fails++;
+        } else {
+            double maxerr = 0;
+            for (uint64_t r = 0; r < nrows; r++)
+                if (fabs((double)outq[r] - (double)refq[r]) > maxerr)
+                    maxerr = fabs((double)outq[r] - (double)refq[r]);
+            int ok = maxerr < 1e-3;
+            printf("q4_k typed %llux%llu: maxerr %.6g %s\n",
+                   (unsigned long long)nrows, (unsigned long long)ncols, maxerr,
+                   ok ? "OK" : "FAIL");
+            if (!ok) fails++;
+        }
+        /* engine-shape replication: 896x4864 (qwen ffn_down with 19
+         * super-blocks per row) - the shape that produced the PPL
+         * regression; verified against the CPU dequant reference */
+        {
+            uint64_t nr = 896, nc = 4864;
+            uint64_t nb2 = nc / 256;
+            rv_q4_k_t *bl = malloc(nr * nb2 * sizeof(rv_q4_k_t));
+            float *dq = malloc(nr * nc * 4);
+            float *xx = malloc(nc * 4), *ref = malloc(nr * 4), *oo = malloc(nr * 4);
+            for (uint64_t i = 0; i < nr * nb2; i++) {
+                for (size_t k = 0; k < sizeof(rv_q4_k_t); k++)
+                    ((unsigned char *)bl)[i * sizeof(rv_q4_k_t) + k] = rand() & 0xff;
+                bl[i].d = t_f32_to_f16((rand() % 100) / 10000.0f);
+                bl[i].dmin = t_f32_to_f16((rand() % 100) / 10000.0f);
+            }
+            for (uint64_t i = 0; i < nc; i++) xx[i] = (float)(rand() % 2000 - 1000) / 1000.0f;
+            for (uint64_t r = 0; r < nr; r++)
+                rv_dequant_row(RV_TENSOR_Q4_K, bl + r * nb2, dq + r * nc, nc);
+            double maxerr = 0; uint64_t badrow = 0;
+            for (uint64_t r = 0; r < nr; r++) {
+                float acc = 0;
+                for (uint64_t c = 0; c < nc; c++) acc += dq[r * nc + c] * xx[c];
+                ref[r] = acc;
+            }
+            int rc = rv_vk_matvec_typed(vk, RV_TENSOR_Q4_K, bl, nr, nc, xx, oo, 1);
+            for (uint64_t r = 0; r < nr; r++) {
+                double e = fabs((double)oo[r] - (double)ref[r]);
+                if (e > maxerr) { maxerr = e; badrow = r; }
+            }
+            printf("q4_k engine-shape %llux%llu: rc=%d maxerr %.6g at row %llu %s\n",
+                   (unsigned long long)nr, (unsigned long long)nc, rc, maxerr,
+                   (unsigned long long)badrow, maxerr < 1e-3 ? "OK" : "FAIL");
+            if (rc != 0 || maxerr >= 1e-3) fails++;
+            /* ENGINE CAPTURE REPLAY: the exact W, x and CPU
+             * reference dumped from a live --gpu run that showed
+             * maxerr 5.8 (tests/write from rv_model RV_VK_AB) */
+            {
+                FILE *wf = fopen("/tmp/ab_W.bin", "rb");
+                FILE *xf = fopen("/tmp/ab_x.bin", "rb");
+                FILE *rf = fopen("/tmp/ab_ref.bin", "rb");
+                if (wf && xf && rf) {
+                    void *W2 = malloc(nr * nb2 * sizeof(rv_q4_k_t));
+                    float *x2 = malloc(nc * 4), *ref2 = malloc(nr * 4),
+                          *o2 = malloc(nr * 4);
+                    fread(W2, 1, nr * nb2 * sizeof(rv_q4_k_t), wf);
+                    fread(x2, 4, nc, xf);
+                    fread(ref2, 4, nr, rf);
+                    int rrc = rv_vk_matvec_typed(vk, RV_TENSOR_Q4_K, W2,
+                                                 nr, nc, x2, o2, 1);
+                    double merr = 0;
+                    for (uint64_t r = 0; r < nr; r++) {
+                        double e = fabs((double)o2[r] - (double)ref2[r]);
+                        if (e > merr) merr = e;
+                    }
+                    printf("q4_k ENGINE-REPLAY: rc=%d maxerr %.6g %s\n",
+                           rrc, merr, merr < 1e-2 ? "OK" : "FAIL");
+                    if (rrc != 0 || merr >= 1e-2) fails++;
+                    free(W2); free(x2); free(ref2); free(o2);
+                }
+                if (wf) fclose(wf);
+                if (xf) fclose(xf);
+                if (rf) fclose(rf);
+            }
+            /* REAL model tensor: blk.11.ffn_down from qwen q4_k_m
+             * (dumped by tests/dump_tensor.c) - the actual data that
+             * regressed engine PPL */
+            {
+                FILE *tf = fopen("/tmp/ffn11.bin", "rb");
+                if (tf) {
+                    rv_q4_k_t *real = malloc(nr * nb2 * sizeof(rv_q4_k_t));
+                    if (fread(real, 1, nr * nb2 * sizeof(rv_q4_k_t), tf)
+                        == nr * nb2 * sizeof(rv_q4_k_t)) {
+                        float *rq = malloc(nr * 4);
+                        for (uint64_t r = 0; r < nr; r++)
+                            rv_dequant_row(RV_TENSOR_Q4_K, real + r * nb2,
+                                           dq + r * nc, nc);
+                        for (uint64_t r = 0; r < nr; r++) {
+                            float acc = 0;
+                            for (uint64_t c = 0; c < nc; c++)
+                                acc += dq[r * nc + c] * xx[c];
+                            rq[r] = acc;
+                        }
+                        int rrc = rv_vk_matvec_typed(vk, RV_TENSOR_Q4_K, real,
+                                                     nr, nc, xx, rq ? rq : rq, 1);
+                        /* reuse oo: redo GPU into oo */
+                        rrc = rv_vk_matvec_typed(vk, RV_TENSOR_Q4_K, real,
+                                                 nr, nc, xx, oo, 1);
+                        double merr = 0;
+                        for (uint64_t r = 0; r < nr; r++) {
+                            double e = fabs((double)oo[r] - (double)rq[r]);
+                            if (e > merr) merr = e;
+                        }
+                        printf("q4_k REAL blk.11 ffn_down: rc=%d maxerr %.6g %s\n",
+                               rrc, merr, merr < 5e-3 ? "OK" : "FAIL");
+                        if (rrc != 0 || merr >= 5e-3) fails++;
+                        free(rq);
+                    } else {
+                        printf("q4_k REAL: dump read failed\n");
+                    }
+                    free(real);
+                    fclose(tf);
+                } else {
+                    printf("q4_k REAL: /tmp/ffn11.bin missing, skipped\n");
+                }
+            }
+            /* now: second call = cache HIT; and an interleaved q8_0
+             * upload between the two (mimics engine layer pattern) */
+            {
+                rv_q8_0_t q8[28];  /* 896x896/32=... small filler: 28 blocks = 896 cols x 1 row */
+                memset(q8, 0, sizeof q8);
+                for (int i = 0; i < 28; i++) q8[i].d = t_f32_to_f16(0.01f);
+                float x8[896], y8 = 0;
+                for (int i = 0; i < 896; i++) x8[i] = 1.0f;
+                rv_vk_matvec_typed(vk, RV_TENSOR_Q8_0, q8, 1, 896, x8, &y8, 1);
+                rc = rv_vk_matvec_typed(vk, RV_TENSOR_Q4_K, bl, nr, nc, xx, oo, 1);
+                maxerr = 0;
+                for (uint64_t r = 0; r < nr; r++) {
+                    double e = fabs((double)oo[r] - (double)ref[r]);
+                    if (e > maxerr) { maxerr = e; badrow = r; }
+                }
+                printf("q4_k engine-shape HIT+interleave: rc=%d maxerr %.6g at row %llu %s\n",
+                       rc, maxerr, (unsigned long long)badrow, maxerr < 1e-3 ? "OK" : "FAIL");
+                if (rc != 0 || maxerr >= 1e-3) fails++;
+            }
+            free(bl); free(dq); free(xx); free(ref); free(oo);
+        }
+
+        free(blocks); free(deq); free(xq); free(refq); free(outq);
+
+        /* isolation: 4 rows, only row 2 has data => only out[2] may
+         * be nonzero (checks cross-row offset math).
+         * expected: block 2.0 with d=1 dmin=0, scales 0x11 (sc=17 for
+         * j<4 pairs, sc=1 for j>=4), qs=0x21 (lo=1 hi=2):
+         * groups 0,1: 32*17*1 + 32*17*2 = 1632 each; groups 2,3:
+         * 32*1 + 32*2 = 96 each; total 2*1632 + 2*96 = 3456 */
+        {
+            uint64_t nr = 4, nc = 512;
+            rv_q4_k_t *bl = calloc(nr * 2, sizeof(rv_q4_k_t));
+            bl[4].d = t_f32_to_f16(1.0f);       /* row 2 block 0 */
+            bl[4].dmin = t_f32_to_f16(0.0f);
+            memset(bl[4].scales, 0x11, 12);
+            for (int k = 0; k < 128; k++) bl[4].qs[k] = 0x21; /* lo=1 hi=2 */
+            float xx[512], oo[4] = {0};
+            for (int i = 0; i < 512; i++) xx[i] = 1.0f;
+            int rc = rv_vk_matvec_typed(vk, RV_TENSOR_Q4_K, bl, nr, nc, xx, oo, 1);
+            printf("q4_k iso: rc=%d outs = %.2f %.2f %.2f %.2f (expect only [2] = 3456)\n",
+                   rc, oo[0], oo[1], oo[2], oo[3]);
+            if (rc != 0 || fabs(oo[0]) > 1e-3 || fabs(oo[1]) > 1e-3 ||
+                fabs(oo[3]) > 1e-3 || fabs(oo[2] - 3456.0f) > 1.0) fails++;
+            free(bl);
+        }
+
+        /* hf subnormal probe: d = raw half 0x0200 (subnormal,
+         * 512 * 2^-24 = 3.0517578125e-05), dmin = 0, scales=1
+         * (raw bytes 0x01 -> sc=1 for j<4), qs=0x11 (lo=1,hi=1):
+         * every element = d * 1 * 1 - 0 = 3.0517578125e-05
+         * row of 256 ones -> y = 256 * 3.0517578125e-05 */
+        {
+            rv_q4_k_t blk;
+            memset(&blk, 0, sizeof(blk));
+            blk.d = 0x0200;             /* raw subnormal half */
+            blk.dmin = 0;
+            memset(blk.scales, 0x01, 12);
+            memset(blk.qs, 0x11, 128);
+            float xx[256], oo = 0;
+            for (int i = 0; i < 256; i++) xx[i] = 1.0f;
+            float expect = 256.0f * 3.0517578125e-05f;
+            int rc = rv_vk_matvec_typed(vk, RV_TENSOR_Q4_K, &blk, 1, 256, xx, &oo, 1);
+            printf("q4_k subnormal-hf: rc=%d out=%.9g (expect %.9g) %s\n",
+                   rc, oo, expect, fabs(oo - expect) < 1e-9 ? "OK" : "FAIL");
+            if (rc != 0 || fabs(oo - expect) > 1e-9) fails++;
+        }
+
+        /* q4_k micro: 1 row, 1 super-block, all scales=0x11, qs=0,
+         * d=1.0, dmin=0.5. get_scale_min_k4: j<4 -> 17, j>=4 -> 1,
+         * so expected = 2*(-8.5*64) + 2*(-0.5*64) = -1152 */
+        {
+            rv_q4_k_t blk;
+            memset(&blk, 0, sizeof(blk));
+            memset(blk.scales, 0x11, 12);
+            blk.d = t_f32_to_f16(1.0f);
+            blk.dmin = t_f32_to_f16(0.5f);
+            float xx[256], oo = 0, ref = 0;
+            for (int i = 0; i < 256; i++) xx[i] = 1.0f;
+            ref = -1152.0f;
+            int rc = rv_vk_matvec_typed(vk, RV_TENSOR_Q4_K, &blk, 1, 256, xx, &oo, 1);
+            printf("q4_k micro: rc=%d out=%.4f (expect %.1f)\n", rc, oo, ref);
+            if (rc != 0 || fabs(oo - ref) > 0.5) fails++;
+        }
     }
 
     rv_vk_destroy(vk);

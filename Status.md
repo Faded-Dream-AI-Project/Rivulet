@@ -259,3 +259,65 @@ on lavapipe; over-budget blocks now count as skip, not failure.
 - src/rv_quants.{c,h}: rv_matvec_quant_range (hybrid CPU half)
 - shaders/*.comp + scripts/spv_bundle.py + scripts/check_spv_embed.py
 - tests/test_vk.c: extended device-side correctness suite
+
+## Phase 2.6: q4_0 + q4_k on the GPU; pure-C audit (sessions 5-6)
+
+### Pure C confirmation (session 5)
+Audited the whole tree for the "reimplement C++ as C" request: there is
+no C++ anywhere - no .cpp/.cc/.cxx/.hpp files, no g++, no std::, no
+classes. All engine code is C17 (the GLSL .comp shaders are Vulkan
+compute shaders, not C++). Compiles clean under
+`gcc -std=c17 -pedantic -Wall -Wextra` after adding explicit POSIX
+feature macros (_POSIX_C_SOURCE 200809L + _DEFAULT_SOURCE) to
+rv_common.h for clock_gettime/madvise/strdup in strict-ISO mode.
+Removed the dead src/rv_vk_matvec.comp (superseded phase-2 shader).
+
+### New device paths
+- Q4_0: 18-byte blocks (f16 d + packed nibbles, value-8), in-shader
+  dequant. Random-matrix test vs CPU quantize reference: maxerr 0.
+- Q4_K: 144-byte super-blocks in the llama.cpp file order
+  (d, dmin, scales[12], qs[128]), 6-bit packed scales via
+  get_scale_min_k4 in GLSL, 4 sub-block groups per super-block.
+  Two bugs found by probe-shader bisection in session 5:
+  1. struct layout was written backwards (d/dmin at 140..143; the
+     gguf layout has them at 0..3, matching rv_quants.h)
+  2. the x index restarted per super-block instead of b*256 offset
+  Both fixed; caught by diffing the shader formula reimplemented in
+  C against rv_dequant_row element-by-element.
+
+### The subnormal trap (session 6, found the hard way)
+After a sandbox recycle wiped the unpushed session-5 commit, the
+session-6 replay put Q4_K tensors on the device for the first time -
+and GPU PPL on qwen q4_k_m regressed to 11.85 (cpu: 5.01). The q4_k_m
+file is MIXED-precision: 12 of 24 ffn_down tensors are Q4_K (rest
+Q6_K), ffn_gate/up + attn q/k/o are Q5_0, attn_v + output are Q8_0;
+session 5's "GPU" run had only ever uploaded the small Q8_0 tensors
+(1.4 MiB), so its q4_k shader was never exercised by the engine and
+its PPL numbers were effectively CPU numbers.
+
+The regression exposed a latent shader bug: hf() decoded subnormal
+f16 scales with exponent `127-15-e` instead of `127-15+1-e` (off by
+one => every subnormal scale 2x too small). Real q4_k weights carry
+subnormal d/dmin in ~99.7% of blocks (16974/17024 in blk.2), but the
+synthetic tests missed it because t_f32_to_f16(1e-4..1e-2) produces
+NORMAL halves. Debug trail: engine-side A/B recompute showed a
+deterministic maxerr of 5.83631; captured (W, x, cpu-ref) from a
+live run and reproduced offline in test_vk; f16 value stats exposed
+the subnormal density; re-derived the decode against rv_f16_to_f32
+(which normalizes from 127-15+1). Fixed in both q4_0 and q4_k
+shaders.
+
+New tests: raw-subnormal-half probe (exact), engine-capture replay
+(maxerr 6.7e-4), engine-shape 896x4864 random (2e-4), plus micro
+(-1152) / iso (3456) / cross-row isolation. Also fixed during
+cleanup: a momentary loss of the load_hparams() call (segfault) -
+restored and re-verified.
+
+### End-to-end (qwen2.5-0.5b q4_k_m, 2 threads + lavapipe)
+- cpu:    4.02 tok/s, PPL 5.0083, " Paris. It is the largest city..."
+- gpu:    PPL 4.9998, same text (24 uploads, ~29 MiB resident)
+- hybrid: PPL 5.0113, same text
+Device path covers the Q4_K ffn_down + Q8_0 tensors; Q6_K/Q5_0 stay
+on CPU until their shaders land (next session).
+Tests: make test 5/5; test_vk covers F32/F16/Q8_0/Q4_0/Q4_K typed +
+range + micros + subnormal + engine-replay - all OK on lavapipe.

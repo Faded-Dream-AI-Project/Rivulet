@@ -1,0 +1,112 @@
+#version 450
+/* rivulet - Q4_K row matvec with in-shader dequant
+ * block (144 bytes, llama.cpp file order): d(f16), dmin(f16),
+ * scales[12], qs[128]. QK_K = 256 elements per block.
+ * Per 64-element sub-block pair:
+ *   scale pair (sc,m) from 6-bit packed scales (get_scale_min_k4)
+ *   low  nibbles of 32 qs bytes -> first 32 elements  (d*sc - min*m)
+ *   high nibbles                 -> next  32 elements
+ */
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Wbuf { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer Xbuf { float x[]; };
+layout(set = 0, binding = 2) buffer Ybuf  { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint cols;
+    uint row0;
+    uint row1;
+    uint nvec;
+} pc;
+
+float hf(uint hbits) {
+    uint sign = (hbits >> 15) & 0x1u;
+    uint exp  = (hbits >> 10) & 0x1fu;
+    uint man  = hbits & 0x3ffu;
+    uint bits;
+    if (exp == 0u) {
+        if (man == 0u) {
+            bits = sign << 31;
+        } else {
+            /* subnormal: value = m * 2^-24. normalize: exponent starts
+             * at 127-15+1 (matching rv_f16_to_f32) and decrements per
+             * shift - the -15 alone is off by a factor of 2. */
+            uint e = 127u - 15u + 1u;
+            uint m = man;
+            while ((m & 0x400u) == 0u) { m <<= 1; e--; }
+            m &= 0x3ffu;
+            bits = (sign << 31) | (e << 23) | (m << 13);
+        }
+    } else if (exp == 31u) {
+        bits = (sign << 31) | (255u << 23) | (man << 13);
+    } else {
+        bits = (sign << 31) | ((exp - 15u + 127u) << 23) | (man << 13);
+    }
+    return uintBitsToFloat(bits);
+}
+
+float byte_at(uint addr) {
+    uint word = w[addr >> 2];
+    return float(int((word >> ((addr & 3u) * 8u)) & 0xffu));
+}
+
+void get_scale_min_k4(int j, uint sq_base, out uint sc, out uint m) {
+    /* q[k] = byte at sq_base + k; mirrors the CPU helper exactly */
+    float qj, qj4, qjm4, qj0;
+    if (j < 4) {
+        qj = byte_at(sq_base + uint(j));
+        sc = uint(qj) & 63u;
+        qj4 = byte_at(sq_base + uint(j) + 4u);
+        m = uint(qj4) & 63u;
+    } else {
+        qj4 = byte_at(sq_base + uint(j) + 4u);
+        qjm4 = byte_at(sq_base + uint(j) - 4u);
+        qj0 = byte_at(sq_base + uint(j));
+        sc = (uint(qj4) & 0xFu) | ((uint(qjm4) >> 6) << 4);
+        m = (uint(qj4) >> 4) | ((uint(qj0) >> 6) << 4);
+    }
+}
+
+void main() {
+    uint total = (pc.row1 - pc.row0) * pc.nvec;
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= total) return;
+    uint vec = id / (pc.row1 - pc.row0);
+    uint r = pc.row0 + (id % (pc.row1 - pc.row0));
+
+    uint nb = pc.cols / 256u;             /* super-blocks per row */
+    uint rowBytes = r * nb * 144u;
+    uint rowx = vec * pc.cols;
+    float acc = 0.0;
+    for (uint b = 0; b < nb; b++) {
+        uint boff = rowBytes + b * 144u;
+        /* struct layout (llama.cpp file order): d, dmin, scales[12],
+         * qs[128]. 144 % 4 == 0 so every block is word-aligned and
+         * the leading d/dmin sit cleanly in word 0. */
+        uint wd = w[boff >> 2];
+        float d = hf(wd & 0xffffu);
+        float dmin = hf(wd >> 16u);
+
+        uint sq_base = boff + 4u;        /* scales at +4 */
+        uint qs_base = boff + 16u;       /* qs bytes at +16 */
+        int is = 0;
+        for (uint j = 0; j < 256u; j += 64u) {
+            uint sc1, m1, sc2, m2;
+            get_scale_min_k4(is + 0, sq_base, sc1, m1);
+            get_scale_min_k4(is + 1, sq_base, sc2, m2);
+            float d1 = d * float(sc1), m1f = dmin * float(m1);
+            float d2 = d * float(sc2), m2f = dmin * float(m2);
+            uint qgroup = (j / 64u) * 32u;
+            for (uint l = 0; l < 32u; l++) {
+                uint p = uint(byte_at(qs_base + qgroup + l));
+                float lo = float(p & 15u);
+                float hi = float(p >> 4);
+                acc += (d1 * lo - m1f) * x[rowx + b * 256u + j + l];
+                acc += (d2 * hi - m2f) * x[rowx + b * 256u + j + 32u + l];
+            }
+            is += 2;
+        }
+    }
+    y[vec * (pc.row1 - pc.row0) + (r - pc.row0)] = acc;
+}

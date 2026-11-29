@@ -7,6 +7,13 @@
 #ifndef RV_COMMON_H
 #define RV_COMMON_H
 
+/* strict ISO C builds need explicit feature macros: clock_gettime
+ * (199309L), madvise (_DEFAULT_SOURCE), strdup (200809L) */
+#if !defined(_POSIX_C_SOURCE) && !defined(_DEFAULT_SOURCE) && !defined(_GNU_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
+#endif
+
 #include <errno.h>
 #include <inttypes.h>
 #include <stdbool.h>

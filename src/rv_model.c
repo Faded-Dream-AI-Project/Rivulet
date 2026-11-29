@@ -272,7 +272,8 @@ static void proj_matvec(rv_model *m, const rv_tensor_info *w, const rv_tensor_in
     int nth = m->pool ? rv_pool_nthreads(m->pool) : 1;
     /* device-supported types: F32/F16/Q8_0 (in-shader dequant) */
     int vktype = (w->type == RV_TENSOR_F32 || w->type == RV_TENSOR_F16 ||
-                  w->type == RV_TENSOR_Q8_0);
+                  w->type == RV_TENSOR_Q8_0 || w->type == RV_TENSOR_Q4_0 ||
+                  w->type == RV_TENSOR_Q4_K);
     if (m->vk && m->vk_mode == RV_VK_MODE_GPU && vktype) {
         if (rv_vk_matvec_typed(m->vk, w->type, data, rows, cols, x, y, 1) == 0)
             goto bias;
@@ -481,7 +482,8 @@ static void proj_matvec_T(rv_model *m, const rv_tensor_info *w, const rv_tensor_
     const void *data = rv_stream_tensor_data(m->stream, w);
     int nth = m->pool ? rv_pool_nthreads(m->pool) : 1;
     int vktype = (w->type == RV_TENSOR_F32 || w->type == RV_TENSOR_F16 ||
-                  w->type == RV_TENSOR_Q8_0);
+                  w->type == RV_TENSOR_Q8_0 || w->type == RV_TENSOR_Q4_0 ||
+                  w->type == RV_TENSOR_Q4_K);
     if (m->vk && m->vk_mode != RV_VK_MODE_OFF && vktype &&
         rv_vk_matvec_typed(m->vk, w->type, data, rows, cols,
                            xT, yT, T) == 0)

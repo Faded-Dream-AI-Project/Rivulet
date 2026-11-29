@@ -93,7 +93,7 @@ struct rv_vk {
     VkFence fence;
 
     /* one pipeline per weight type */
-    VkPipeline pipe_f32, pipe_f16, pipe_q8_0;
+    VkPipeline pipe_f32, pipe_f16, pipe_q8_0, pipe_q4_0, pipe_q4_k;
     VkPipelineLayout playout;
     VkDescriptorSetLayout dsl;
     VkDescriptorPool dpool;
@@ -450,6 +450,10 @@ rv_vk *rv_vk_create(int verbose) {
                "f16 pipeline");
     VKCHK_GOTO(make_pipeline(v, rv_vk_matvec_q8_0_spv, rv_vk_matvec_q8_0_spv_len, &v->pipe_q8_0),
                "q8_0 pipeline");
+    VKCHK_GOTO(make_pipeline(v, rv_vk_matvec_q4_0_spv, rv_vk_matvec_q4_0_spv_len, &v->pipe_q4_0),
+               "q4_0 pipeline");
+    VKCHK_GOTO(make_pipeline(v, rv_vk_matvec_q4_k_spv, rv_vk_matvec_q4_k_spv_len, &v->pipe_q4_k),
+               "q4_k pipeline");
 
     VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VKCHK_GOTO(vkCreateFence(v->dev, &fci, NULL, &v->fence), "fence");
@@ -543,6 +547,8 @@ void rv_vk_destroy(rv_vk *vk) {
     if (vk->pipe_f32) vkDestroyPipeline(vk->dev, vk->pipe_f32, NULL);
     if (vk->pipe_f16) vkDestroyPipeline(vk->dev, vk->pipe_f16, NULL);
     if (vk->pipe_q8_0) vkDestroyPipeline(vk->dev, vk->pipe_q8_0, NULL);
+    if (vk->pipe_q4_0) vkDestroyPipeline(vk->dev, vk->pipe_q4_0, NULL);
+    if (vk->pipe_q4_k) vkDestroyPipeline(vk->dev, vk->pipe_q4_k, NULL);
     if (vk->playout) vkDestroyPipelineLayout(vk->dev, vk->playout, NULL);
     if (vk->dpool) vkDestroyDescriptorPool(vk->dev, vk->dpool, NULL);
     if (vk->dsl) vkDestroyDescriptorSetLayout(vk->dev, vk->dsl, NULL);
@@ -880,6 +886,8 @@ static VkPipeline pipe_for(rv_vk *v, int type) {
     case RV_TENSOR_F32: return v->pipe_f32;
     case RV_TENSOR_F16: return v->pipe_f16;
     case RV_TENSOR_Q8_0: return v->pipe_q8_0;
+    case RV_TENSOR_Q4_0: return v->pipe_q4_0;
+    case RV_TENSOR_Q4_K: return v->pipe_q4_k;
     default: return VK_NULL_HANDLE;
     }
 }
@@ -905,6 +913,8 @@ static uint64_t wbytes_for(int type, uint64_t rows, uint64_t cols) {
     case RV_TENSOR_F32:  return rows * cols * 4;
     case RV_TENSOR_F16:  return rows * cols * 2;
     case RV_TENSOR_Q8_0: return rows * (cols / 32) * 34;
+    case RV_TENSOR_Q4_0: return rows * (cols / 32) * 18;
+    case RV_TENSOR_Q4_K: return rows * (cols / 256) * 144;
     default: return 0;
     }
 }
