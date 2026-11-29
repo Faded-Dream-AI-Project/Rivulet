@@ -321,3 +321,57 @@ Device path covers the Q4_K ffn_down + Q8_0 tensors; Q6_K/Q5_0 stay
 on CPU until their shaders land (next session).
 Tests: make test 5/5; test_vk covers F32/F16/Q8_0/Q4_0/Q4_K typed +
 range + micros + subnormal + engine-replay - all OK on lavapipe.
+
+## Phase 2.7: full-quant GPU coverage + IMPLEMENTED.md (session 7)
+
+### Q5_0 + Q6_K shaders — every weight type in q4_k_m now on device
+- `rv_vk_matvec_q5_0.comp`: 22-byte blocks (f16 d, qh[4] bitmap,
+  qs[16] nibbles), value = (nib | highbit?16:0) - 16; straddling-word
+  reads for d and qh handled by explicit shift paths
+- `rv_vk_matvec_q6_k.comp`: 210-byte blocks (ql[128], qh[64] 2-bit,
+  int8 scales[16], trailing f16 d at +208), 2 x 128-element halves per
+  super-block, per-l scale pairs sc[is+0..6]
+- BUG found by test: q6_k scales are SIGNED int8; byte_at returned
+  unsigned (128..255 for negatives) => maxerr 872 until a signed
+  sbyte_at was added. q5_0 micro expectation was wrong in the test
+  itself (shader was right: -15).
+- gates/wbytes/pipelines wired in rv_vk.c; model vktype gate now
+  F32/F16/Q8_0/Q4_0/Q4_K/Q5_0/Q6_K (single + batch paths)
+
+### The stale-binary false alarm (worth remembering)
+After the q6_k sign fix, a full battery showed GPU PPL 17.19 — but
+the engine binary had NOT been relinked (only test_vk was rebuilt),
+so it still ran the unsigned-scale q6_k shader. Clean rebuild =>
+PPL 4.9920, deterministic across 3 identical runs. Lesson repeated
+from session 4 #2: always `make clean` (or rebuild all targets)
+before engine batteries after shader changes.
+
+### End-to-end (qwen2.5-0.5b q4_k_m, 2 threads + lavapipe)
+- generation: identical text in all 3 modes (" Paris. It is the
+  largest city in Europe and the second...")
+- PPL: cpu 5.0083 / gpu 4.9920 / hybrid 5.0096. The gpu-vs-cpu
+  delta is the activation path: CPU quantizes x to q8_0 for the int8
+  dots, GPU shaders multiply raw f32 x (gpu slightly more accurate)
+- device residency: 168 uploads, 235.5 MiB across 2 segments,
+  85,848 cache hits / 0 churn at steady state — the ENTIRE quantized
+  weight set (attn + ffn, all layers) now runs on device
+- speed on this software-device box: cpu 3.97 / gpu 2.57 / hybrid
+  2.54 tok/s (llvmpipe tax; real GPU expected to flip this)
+- tests: make test 5/5; test_vk 13 checks OK (incl. q5_0 random
+  maxerr 0, q6_k random 1.1e-4, engine shapes, micros, subnormal
+  probe, engine-capture replay)
+
+### IMPLEMENTED.md added at repo root
+Accurate inventory of what exists (with the stale Status.md claims
+corrected: tied embeddings ARE supported). Purpose: prevent
+re-implementing existing functionality.
+
+### Still open (next session)
+- context-overflow: still a hard error at pos >= max_ctx (sliding
+  window / KV eviction not started this session)
+- llama-family chat template; jinja reading from GGUF
+- remaining GPU types: Q4_1/Q5_1 (rare in the wild), Q2_K/Q3_K/
+  Q5_K (small models), BF16
+- vision-tower SIMD; the old qwen q8_0 T=2-vs-oracle question from
+  session 2 (PPL paths now agree to 0.15%, suggests it was an
+  oracle-side window/BOS artifact, but never root-caused)

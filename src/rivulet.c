@@ -205,7 +205,7 @@ int main(int argc, char **argv) {
                     sum += exp((double)logits[j] - mx);
                 double nlli = -(log(exp((double)logits[next] - mx) / sum));
                 nll += nlli;
-                if (getenv("RV_PPL_DEBUG") && counted < 20)
+                if (getenv("RV_PPL_DEBUG") && counted < 600)
                     fprintf(stderr, "[ppl] i=%llu tok=%d nll=%.4f\n",
                             (unsigned long long)counted, next, nlli);
                 counted++;

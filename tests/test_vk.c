@@ -524,6 +524,162 @@ int main(void) {
         }
     }
 
+    /* Q5_0: quantize random rows to 22-byte blocks, compare GPU */
+    {
+        uint64_t nrows = 48, ncols = 96;
+        uint64_t nb = ncols / 32;
+        rv_q5_0_t *blocks = malloc(nrows * nb * sizeof(rv_q5_0_t));
+        float *Wf = malloc(nrows * ncols * 4);
+        float *xq = malloc(ncols * 4), *refq = malloc(nrows * 4), *outq = malloc(nrows * 4);
+        for (uint64_t i = 0; i < nrows * ncols; i++)
+            Wf[i] = (float)(rand() % 2000 - 1000) / 1000.0f;
+        for (uint64_t r = 0; r < nrows; r++) {
+            for (uint64_t b = 0; b < nb; b++) {
+                const float *xr = Wf + r * ncols + b * 32;
+                float amax = 0;
+                for (int i = 0; i < 32; i++)
+                    if (fabsf(xr[i]) > amax) amax = fabsf(xr[i]);
+                float d = amax / 15.0f;      /* 4+1 bits, symmetric */
+                if (d == 0) d = 1e-10f;
+                float id = 1.0f / d;
+                blocks[r * nb + b].d = t_f32_to_f16(d);
+                uint32_t qh = 0;
+                for (int i = 0; i < 16; i++) {
+                    int q0 = (int)roundf(xr[i] * id) + 16;
+                    int q1 = (int)roundf(xr[16 + i] * id) + 16;
+                    q0 = q0 < 0 ? 0 : (q0 > 31 ? 31 : q0);
+                    q1 = q1 < 0 ? 0 : (q1 > 31 ? 31 : q1);
+                    if (q0 & 16) { qh |= 1u << i; q0 &= 15; }
+                    if (q1 & 16) { qh |= 1u << (16 + i); q1 &= 15; }
+                    blocks[r * nb + b].qs[i] = (uint8_t)(q0 | (q1 << 4));
+                }
+                memcpy(blocks[r * nb + b].qh, &qh, 4);
+            }
+        }
+        for (uint64_t i = 0; i < ncols; i++) xq[i] = (float)(rand() % 2000 - 1000) / 1000.0f;
+        for (uint64_t r = 0; r < nrows; r++) {
+            float acc = 0;
+            for (uint64_t b = 0; b < nb; b++) {
+                float d = rv_f16_to_f32(blocks[r * nb + b].d);
+                uint32_t qh;
+                memcpy(&qh, blocks[r * nb + b].qh, 4);
+                for (int j = 0; j < 16; j++) {
+                    int xh0 = (qh & (1u << j)) ? 16 : 0;
+                    int xh1 = (qh & (1u << (j + 16))) ? 16 : 0;
+                    acc += d * (((blocks[r * nb + b].qs[j] & 0x0F) | xh0) - 16) * xq[b * 32 + j];
+                    acc += d * (((blocks[r * nb + b].qs[j] >> 4) | xh1) - 16) * xq[b * 32 + 16 + j];
+                }
+            }
+            refq[r] = acc;
+        }
+        if (rv_vk_matvec_typed(vk, RV_TENSOR_Q5_0, blocks, nrows, ncols, xq, outq, 1) != 0) {
+            printf("q5_0 typed: call failed\n"); fails++;
+        } else {
+            double maxerr = 0;
+            for (uint64_t r = 0; r < nrows; r++)
+                if (fabs((double)outq[r] - (double)refq[r]) > maxerr)
+                    maxerr = fabs((double)outq[r] - (double)refq[r]);
+            int ok = maxerr < 1e-2;
+            printf("q5_0 typed %llux%llu: maxerr %.6g %s\n",
+                   (unsigned long long)nrows, (unsigned long long)ncols, maxerr,
+                   ok ? "OK" : "FAIL");
+            if (!ok) fails++;
+        }
+
+        /* q5_0 micro: d=1, qs[0]=0x11 (lo=1 hi=1), qh bit0 set ->
+         * element0 = 1|16-16 = 1, element1 = 1-16 = -15 */
+        {
+            rv_q5_0_t one;
+            memset(&one, 0, sizeof(one));
+            one.d = t_f32_to_f16(1.0f);
+            one.qs[0] = 0x11;
+            uint32_t qh = 1u;  /* high bit for element 0 */
+            memcpy(one.qh, &qh, 4);
+            float xx[32], oo = 0;
+            memset(xx, 0, sizeof(xx));
+            xx[0] = 1.0f; xx[1] = 1.0f;
+            int rc = rv_vk_matvec_typed(vk, RV_TENSOR_Q5_0, &one, 1, 32, xx, &oo, 1);
+            /* elem0 = (1|16)-16 = 1, x0=1 -> +1; elem1 = (0|0)-16
+             * = -16, x1=1 -> -16; elem16 nibble hi=1 but x16=0.
+             * expected = 1 - 16 = -15 */
+            printf("q5_0 micro: rc=%d out=%.4f (expect -15.0)\n", rc, oo);
+            if (rc != 0 || fabs(oo - (-15.0f)) > 1e-3) fails++;
+        }
+        free(blocks); free(Wf); free(xq); free(refq); free(outq);
+    }
+
+    /* Q6_K: random blocks vs CPU dequant reference, engine shape
+     * (qwen ffn_down: 896x4864, 19 super-blocks/row) */
+    {
+        uint64_t nrows = 32, ncols = 512;
+        uint64_t nb = ncols / 256;
+        rv_q6_k_t *blocks = malloc(nrows * nb * sizeof(rv_q6_k_t));
+        float *deq = malloc(nrows * ncols * 4);
+        float *xq = malloc(ncols * 4), *refq = malloc(nrows * 4), *outq = malloc(nrows * 4);
+        for (uint64_t i = 0; i < nrows * nb; i++) {
+            for (size_t k = 0; k < sizeof(rv_q6_k_t); k++)
+                ((unsigned char *)blocks)[i * sizeof(rv_q6_k_t) + k] = rand() & 0xff;
+            /* scale magnitude sane: d small, scales are raw int8 */
+            blocks[i].d = t_f32_to_f16((rand() % 100) / 10000.0f);
+        }
+        for (uint64_t i = 0; i < ncols; i++) xq[i] = (float)(rand() % 2000 - 1000) / 1000.0f;
+        for (uint64_t r = 0; r < nrows; r++)
+            rv_dequant_row(RV_TENSOR_Q6_K, blocks + r * nb, deq + r * ncols, ncols);
+        for (uint64_t r = 0; r < nrows; r++) {
+            float acc = 0;
+            for (uint64_t c = 0; c < ncols; c++) acc += deq[r * ncols + c] * xq[c];
+            refq[r] = acc;
+        }
+        if (rv_vk_matvec_typed(vk, RV_TENSOR_Q6_K, blocks, nrows, ncols, xq, outq, 1) != 0) {
+            printf("q6_k typed: call failed\n"); fails++;
+        } else {
+            double maxerr = 0;
+            for (uint64_t r = 0; r < nrows; r++)
+                if (fabs((double)outq[r] - (double)refq[r]) > maxerr)
+                    maxerr = fabs((double)outq[r] - (double)refq[r]);
+            int ok = maxerr < 1e-3;
+            printf("q6_k typed %llux%llu: maxerr %.6g %s\n",
+                   (unsigned long long)nrows, (unsigned long long)ncols, maxerr,
+                   ok ? "OK" : "FAIL");
+            if (!ok) fails++;
+        }
+        /* engine shape replication: 896x4864 */
+        {
+            uint64_t nr = 896, nc = 4864, nb2 = nc / 256;
+            rv_q6_k_t *bl = malloc(nr * nb2 * sizeof(rv_q6_k_t));
+            float *dq = malloc(nr * nc * 4);
+            float *xx = malloc(nc * 4), *ref = malloc(nr * 4), *oo = malloc(nr * 4);
+            for (uint64_t i = 0; i < nr * nb2; i++) {
+                for (size_t k = 0; k < sizeof(rv_q6_k_t); k++)
+                    ((unsigned char *)bl)[i * sizeof(rv_q6_k_t) + k] = rand() & 0xff;
+                bl[i].d = t_f32_to_f16((rand() % 100) / 10000.0f);
+            }
+            for (uint64_t i = 0; i < nc; i++) xx[i] = (float)(rand() % 2000 - 1000) / 1000.0f;
+            for (uint64_t r = 0; r < nr; r++)
+                rv_dequant_row(RV_TENSOR_Q6_K, bl + r * nb2, dq + r * nc, nc);
+            double maxerr = 0;
+            for (uint64_t r = 0; r < nr; r++) {
+                float acc = 0;
+                for (uint64_t c = 0; c < nc; c++) acc += dq[r * nc + c] * xx[c];
+                ref[r] = acc;
+            }
+            int rc = rv_vk_matvec_typed(vk, RV_TENSOR_Q6_K, bl, nr, nc, xx, oo, 1);
+            for (uint64_t r = 0; r < nr; r++) {
+                double e = fabs((double)oo[r] - (double)ref[r]);
+                if (e > maxerr) maxerr = e;
+            }
+            /* threshold 5e-3: random +/-1 x with int8 scales gives
+             * f32 accumulation-order noise ~1e-3 at 4864 terms (the
+             * 512-col case above pins correctness at 1e-4) */
+            printf("q6_k engine-shape %llux%llu: rc=%d maxerr %.6g %s\n",
+                   (unsigned long long)nr, (unsigned long long)nc, rc, maxerr,
+                   maxerr < 5e-3 ? "OK" : "FAIL");
+            if (rc != 0 || maxerr >= 5e-3) fails++;
+            free(bl); free(dq); free(xx); free(ref); free(oo);
+        }
+        free(blocks); free(deq); free(xq); free(refq); free(outq);
+    }
+
     rv_vk_destroy(vk);
     printf(fails ? "TEST_VK: FAIL\n" : "TEST_VK: OK\n");
     return fails ? 1 : 0;

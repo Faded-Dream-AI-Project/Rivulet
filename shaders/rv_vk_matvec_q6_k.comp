@@ -1,0 +1,117 @@
+#version 450
+/* rivulet - Q6_K row matvec with in-shader dequant
+ * block (210 bytes): ql[128] (low nibbles), qh[64] (2 high bits
+ * each), scales[16] (int8), d (f16). QK_K = 256 elements per block.
+ * Per 128-element half, for l in 0..31 with is = l/16:
+ *   q1 = (ql[l]    & 0xF) | ((qh[l]     & 3) << 4) - 32  -> y[nn+l]
+ *   q2 = (ql[l+32] & 0xF) | ((qh[l]  >> 2 & 3) << 4) - 32  -> y[nn+32+l]
+ *   q3 = (ql[l]    >> 4)  | ((qh[l]  >> 4 & 3) << 4) - 32  -> y[nn+64+l]
+ *   q4 = (ql[l+32] >> 4)  | ((qh[l]  >> 6 & 3) << 4) - 32  -> y[nn+96+l]
+ *   scales advance 8 per 128-half: sc[is+0], sc[is+2], sc[is+4],
+ *   sc[is+6]; value = d * sc * q
+ * Matches deq_q6_k in rv_quants.c exactly. 210 % 4 == 2, so the
+ * trailing f16 d straddles words when (boff+208)%4 != 0.
+ */
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Wbuf { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer Xbuf { float x[]; };
+layout(set = 0, binding = 2) buffer Ybuf  { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint cols;
+    uint row0;
+    uint row1;
+    uint nvec;
+} pc;
+
+float hf(uint hbits) {
+    uint sign = (hbits >> 15) & 0x1u;
+    uint exp  = (hbits >> 10) & 0x1fu;
+    uint man  = hbits & 0x3ffu;
+    uint bits;
+    if (exp == 0u) {
+        if (man == 0u) {
+            bits = sign << 31;
+        } else {
+            /* subnormal: normalize; exponent starts at 127-15+1 and
+             * decrements per shift (matches rv_f16_to_f32) */
+            uint e = 127u - 15u + 1u;
+            uint m = man;
+            while ((m & 0x400u) == 0u) { m <<= 1; e--; }
+            m &= 0x3ffu;
+            bits = (sign << 31) | (e << 23) | (m << 13);
+        }
+    } else if (exp == 31u) {
+        bits = (sign << 31) | (255u << 23) | (man << 13);
+    } else {
+        bits = (sign << 31) | ((exp - 15u + 127u) << 23) | (man << 13);
+    }
+    return uintBitsToFloat(bits);
+}
+
+float byte_at(uint addr) {
+    uint word = w[addr >> 2];
+    return float(int((word >> ((addr & 3u) * 8u)) & 0xffu));
+}
+
+float sbyte_at(uint addr) {
+    /* signed int8: the q6_k scales are int8_t and may be negative */
+    uint word = w[addr >> 2];
+    int b = int((word >> ((addr & 3u) * 8u)) & 0xffu);
+    return float(b < 128 ? b : b - 256);
+}
+
+void main() {
+    uint total = (pc.row1 - pc.row0) * pc.nvec;
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= total) return;
+    uint vec = id / (pc.row1 - pc.row0);
+    uint r = pc.row0 + (id % (pc.row1 - pc.row0));
+
+    uint nb = pc.cols / 256u;             /* super-blocks per row */
+    uint rowBytes = r * nb * 210u;
+    uint rowx = vec * pc.cols;
+    float acc = 0.0;
+    for (uint b = 0; b < nb; b++) {
+        uint boff = rowBytes + b * 210u;
+        /* trailing f16 d at +208 */
+        uint doff = boff + 208u;
+        uint wd = w[doff >> 2];
+        uint sd = (doff & 3u) * 8u;
+        uint h16;
+        if (sd <= 16u) {
+            h16 = (wd >> sd) & 0xffffu;
+        } else {
+            uint wd2 = w[(doff >> 2) + 1u];
+            h16 = ((wd >> sd) | (wd2 << (32u - sd))) & 0xffffu;
+        }
+        float d = hf(h16);
+
+        uint ql_base = boff;              /* ql[128] at +0 */
+        uint qh_base = boff + 128u;       /* qh[64] at +128 */
+        uint sc_base = boff + 192u;       /* scales[16] at +192 */
+        for (uint nn = 0; nn < 256u; nn += 128u) {
+            uint qlh = ql_base + (nn / 128u) * 64u;   /* +64 per half */
+            uint qhh = qh_base + (nn / 128u) * 32u;   /* +32 per half */
+            uint sch = sc_base + (nn / 128u) * 8u;    /* +8 per half */
+            for (uint l = 0; l < 32u; l++) {
+                uint is = l / 16u;
+                float sc1 = sbyte_at(sch + is + 0u);
+                float sc2 = sbyte_at(sch + is + 2u);
+                float sc3 = sbyte_at(sch + is + 4u);
+                float sc4 = sbyte_at(sch + is + 6u);
+                float qh_b = byte_at(qhh + l);
+                uint q1 = (uint(byte_at(qlh + l)) & 0xFu) | ((((uint(qh_b) >> 0) & 3u)) << 4);
+                uint q2 = (uint(byte_at(qlh + l + 32u)) & 0xFu) | ((((uint(qh_b) >> 2) & 3u)) << 4);
+                uint q3 = (uint(byte_at(qlh + l)) >> 4) | ((((uint(qh_b) >> 4) & 3u)) << 4);
+                uint q4 = (uint(byte_at(qlh + l + 32u)) >> 4) | ((((uint(qh_b) >> 6) & 3u)) << 4);
+                acc += d * sc1 * float(int(q1) - 32) * x[rowx + b * 256u + nn + l];
+                acc += d * sc2 * float(int(q2) - 32) * x[rowx + b * 256u + nn + 32u + l];
+                acc += d * sc3 * float(int(q3) - 32) * x[rowx + b * 256u + nn + 64u + l];
+                acc += d * sc4 * float(int(q4) - 32) * x[rowx + b * 256u + nn + 96u + l];
+            }
+        }
+    }
+    y[vec * (pc.row1 - pc.row0) + (r - pc.row0)] = acc;
+}
