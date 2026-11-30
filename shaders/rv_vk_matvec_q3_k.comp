@@ -4,12 +4,11 @@
  * packed), f16 d. No dmin; quants are offset by 4 unless the hmask
  * bit is set:
  *   y = d_all * (scales[g]-32) * ((q >> shift & 3) - (hm[l]&m ? 0 : 4))
- * Group layout (correct mapping, matches fixed deq_q3_k):
+ * Group layout (matches llama.cpp dequantize_row_q3_K):
  *   per 128 chunk, 8 groups of 16: g even -> q[l], g odd -> q[l+16],
- *   shift = (g/2)*2, m-bit index = g (within the chunk, 0..7),
- *   q advances 32 per chunk, hmask shared across both chunks
- *   (bit index = chunk*8 + g... NO: llama.cpp m walks 0..7 per
- *   chunk since hmask[32] covers 256 = 8 bits x 32 l).
+ *   shift = (g/2)*2, q advances 32 per chunk.  The hmask bit index is
+ *   chunk*4 + g/2: one bit is shared by the even/odd group pair, so the
+ *   full 256-element block consumes hmask bits 0..7 for every l.
  * Scales: 12 bytes -> 16 int8 via the aux shuffle (kmask1/kmask2).
  */
 layout(local_size_x = 64) in;
@@ -106,7 +105,9 @@ void main() {
                 float dl = d_all * (sc - 32.0);
                 uint qb = qbase + (g % 2u) * 16u;
                 uint shift = (g / 2u) * 2u;
-                uint mb = 1u << ((nn / 128u) * 8u + g);   /* hmask bit: global group index */
+                /* llama.cpp walks one hmask bit per j (two groups share it),
+                 * so the bit index is chunk*4 + g/2 (0..7), not the raw group. */
+                uint mb = 1u << ((nn / 128u) * 4u + (g / 2u));
                 for (uint l = 0; l < 16u; l++) {
                     float qv = float(int((ubyte_at(qb + l) >> shift) & 3u));
                     /* odd groups read hmask[l+16] (llama.cpp pair layout) */

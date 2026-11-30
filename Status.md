@@ -1,9 +1,11 @@
 # Rivulet — Project Status
 
-Honest, verification-based status. Last updated: after Phase 1.1 (top-k,
-chat mode, batched ingest, K-quant verification).
+Honest, verification-based status. Last updated: Phase 2.8 session 9
+(2026-11-30). The Phase 1 section below is kept for history; later
+sections supersede it (notably: tied embeddings work, context shift is
+implemented, and chat templates cover the llama family).
 "Working" means: I ran it and confirmed the result against llama.cpp
-(b12816) as the oracle, not "it should work".
+(b12844 in the latest session) as the oracle, not "it should work".
 
 ## Implemented (code exists)
 
@@ -404,3 +406,58 @@ re-implementing existing functionality.
 1. q2_k CPU garbage root cause (numpy np_fwd3 or per-tensor A/B on a 4864-col Q2_K tensor)
 2. q3_k shader hmask mixed-bit bug (probe shader or byte-level dump)
 3. Remove q3k test knobs; end-to-end battery all types; IMPLEMENTED/ROADMAP final
+
+## Phase 2.8 (session 9) — Llama-3.2 root cause, q3_k shader closed, docs
+
+### Llama-3.2-3B f16 produced "!!!" — two real bugs found
+
+1. **Embedding lookup overflow (the actual root cause).** The token
+   embedding path dequantized into a fixed `float tmp[1024]` and then
+   copied `hidden` floats from it. For Qwen2.5-0.5B (`hidden=896`) that
+   was harmless; for Llama-3.2-3B (`hidden=3072`) it read 2 KiB past the
+   stack buffer, so the first hidden state was garbage and every logit
+   was 0.0 (top-5 tie at 0). The same bug existed in the batched prompt
+   path, which is why the default CLI path failed while
+   `RV_MM_DEBUG=1` (single-token ingest) also failed differently.
+   Fixed both paths: F16/BF16 are converted elementwise; quantized
+   embeddings are dequantized one block at a time straight into the
+   destination (no size assumption). Verified: Llama-3.2-3B plain
+   `"The capital of France is"` -> `" Paris. The capital of Italy is
+   Rome. ..."`, matching the llama.cpp oracle's first token.
+2. **`rope_freqs.weight` was ignored.** This model carries the llama3
+   frequency ramp as a (64,) f32 tensor rather than scaling metadata
+   (`[1.0 x29, 1.23, 1.65, 2.27, 3.29, 5.17, 9.66, 32.0 x29]`). Added
+   loading + application (`theta / factor[i]`, matching ggml's
+   `theta/ff`), with `RV_NO_ROPE_FREQS=1` for A/B debugging.
+
+### q3_k shader fixed and device-verified
+The hmask bit index was the raw group (`chunk*8 + g`); llama.cpp shares
+one bit per even/odd group pair, so it is `chunk*4 + g/2`. The CPU
+dequant already advances the mask once per `j`. `build/test_vk` now
+passes the Q3_K typed random test with maxerr **8.94e-08**; the
+Q3K_ZERO_HMASK / Q3K_ONES_HMASK bisect knobs were removed from
+`tests/test_vk.c`.
+
+### Verification this session
+- `make test` (with `RIVULET_MODEL=Qwen2.5-0.5B-Instruct-f16.gguf`):
+  5/5 pass (quants, gguf, tokenizer, special, chat). Without a model,
+  model-dependent tests SKIP and the suite still passes.
+- `build/test_vk`: all 13 tensor types OK, including Q3_K.
+- Qwen2.5-0.5B f16: `" Paris. It is the largest city in Europe and the
+  third"` (unchanged).
+- Llama-3.2-3B-SAM f16: plain and `--chat` (auto llama3) both coherent;
+  chat -> `"The capital of France is Paris."`
+- Context shift: `-c 32 -n 60` completes without an overflow error
+  (generation stops at EOS after 29 tokens).
+
+### Still open
+- Q2_K model-level generation: CPU dequant mapping and the device
+  shader test pass, but the earlier q2_k model test produced garbage and
+  no q2_k model remains locally to re-run end-to-end.
+- Real-GPU benchmark (all device validation is still lavapipe/llvmpipe).
+
+### Docs
+`IMPLEMENTED.md` rewritten for the full Phase 2.8 state (architectures,
+13 shaders, tokenizer pretokenizers, chat templates, context shift,
+multimodal, tests, open items). `README.md`, `ROADMAP.md`, and this file
+updated to match.

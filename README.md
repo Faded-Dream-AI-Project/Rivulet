@@ -1,44 +1,74 @@
 # Rivulet
 
-Rivulet is an inference engine built for machines that shouldn't be able to run modern large models, but can. Instead of loading a whole model into memory, Rivulet streams it through your hardware one layer at a time, optimizing for the fastest possible layer loading. Your RAM is spent on what matters: a large context window.
+Rivulet is an inference engine built for machines that shouldn't be able
+to run modern large models, but can. Instead of loading a whole model
+into memory, Rivulet streams it through your hardware one layer at a
+time, optimizing for the fastest possible layer loading. Your RAM is
+spent on what matters: a large context window.
 
-- Runs on 4GB RAM and 4GB VRAM (or less)
+- Runs in a few hundred MiB of RAM with a small resident ring (or uses
+  the whole model when it fits)
 - Layer-by-layer weight streaming instead of full-model residency
-- Large context kept in system RAM
-- Built for big MoE and dense models alike
+- Large context kept in system RAM, with a sliding KV window for
+  generations longer than the configured context
+- Pure C17 engine: no C++ and no runtime dependencies on CPU builds
+- Optional Vulkan compute offload (`--gpu`, `--hybrid`)
 
-## Status: Phase 1 (CPU) — complete and verified
+## Status: Phase 2.8 — CPU + Vulkan + multimodal
 
-Phase 1 implements the full inference pipeline in C17 with **zero dependencies**
-(libc + pthreads only), verified against llama.cpp as the reference oracle:
+Rivulet implements the full inference pipeline in C17 and is verified
+against llama.cpp as the reference oracle. Current coverage:
+
+| Area | What works |
+| --- | --- |
+| Architectures | qwen2 / qwen2.5, qwen3, llama 2/3.x, mistral, yi |
+| Tensor formats | F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K |
+| Prompt ingest | single-token and batched (chunks of 64) |
+| Sampling | greedy, temperature, top-k, top-p |
+| Chat | built-in raw, ChatML, Llama-3, Mistral, Gemma, Phi-3, Zephyr, Alpaca; auto-detected, `--template` / `--system` overrides |
+| Long context | sliding KV window / context shift (oldest half evicted) |
+| GPU | Vulkan compute for all 13 tensor types, GPU/hybrid modes, segmented weight cache |
+| Multimodal | mmproj vision tower + embedding injection (SmolVLM2 verified) |
+| Tokenizer | byte-level BPE with qwen2 / llama3 / GPT-2 pretokenizers, special tokens, BOS handling |
+
+### Verified against llama.cpp (b12844)
 
 | Check | Rivulet | llama.cpp (oracle) |
 | --- | --- | --- |
-| Tokenizer (83-token torture test: contractions, CJK, whitespace, numbers) | 83/83 token IDs identical | reference |
-| Perplexity, Qwen2.5-0.5B-Instruct Q8_0, same 512-token text | **9.4721** | 9.4910 |
-| Greedy completion "The capital of France is" | " located in the center of the country, in the region of Île-de-F..." | — |
-| Peak RSS, resident ring = 1 layer | **418 MiB** | 765 MiB (all layers resident) |
+| Tokenizer torture set (contractions, CJK, whitespace, numbers) | 83/83 ids identical | reference |
+| Llama-3.2 BPE prompt ids | identical (BOS added per metadata) | reference |
+| Perplexity, Qwen2.5-0.5B Q8_0, same 512-token text | **9.4721** | 9.4910 |
+| Perplexity, Qwen2.5-0.5B Q4_K_M, same text | **9.8192** | 9.7776 |
+| Greedy "The capital of France is" (Qwen f16) | " Paris. It is the largest city..." | same first tokens |
+| Greedy "The capital of France is" (Llama-3.2-3B f16) | " Paris. The capital of Italy is Rome..." | " Paris." |
+| Chat, Qwen auto-ChatML | "The capital of France is Paris." | same |
+| Chat, Llama-3.2 auto-Llama-3 | "The capital of France is Paris." | coherent |
+| Context shift, `-c 32 -n 60` | completes, no overflow error | — |
+| Peak RSS, Qwen2.5-0.5B Q8_0, ring = 1 | **418 MiB** | 765 MiB (all resident) |
 
-The perplexity delta (9.47 vs 9.49) is the expected effect of activation
-quantization noise in the Q8_0 matvec kernels (both engines quantize
-activations to Q8_0; rounding details differ slightly).
+The perplexity delta is the expected activation-quantization noise in
+the quantized matvec kernels (both engines quantize activations; the
+rounding details differ slightly).
 
 ## The streaming design
 
-All tensor data lives in a read-only `mmap` of the GGUF file. The streamer
-controls residency per layer:
+All tensor data lives in a read-only `mmap` of the GGUF file. The
+streamer controls residency per layer:
 
-- **pin** — `madvise(MADV_WILLNEED)` (kernel readahead), then touch one byte
-  per page so the mapping materializes and RSS is accounted.
-- **unpin** — `madvise(MADV_DONTNEED)`: our pages drop out of RSS, but the
-  kernel page cache keeps the bytes warm, so refaults are nearly free.
-- A ring of `--resident N` layers stays pinned; the least-recently-used ring
-  member is evicted when the walker advances.
+- **pin** — `madvise(MADV_WILLNEED)` (kernel readahead), then touch one
+  byte per page so the mapping materializes and RSS is accounted.
+- **unpin** — `madvise(MADV_DONTNEED)`: our pages drop out of RSS, but
+  the kernel page cache keeps the bytes warm, so refaults are nearly
+  free.
+- A ring of `--resident N` layers stays pinned; the least-recently-used
+  ring member is evicted when the walker advances.
 
-This gives a hard RSS bound: model bytes resident ≈ N layers + embeddings +
-output head, while a large KV cache (context) can safely own the rest of RAM.
+This gives a hard RSS bound: model bytes resident ≈ N layers +
+embeddings + output head, while a large KV cache (context) can safely
+own the rest of RAM.
 
-Measured on 2-core AVX2, Qwen2.5-0.5B-Instruct Q8_0, 24 generated tokens:
+Measured on a 2-core AVX2 machine, Qwen2.5-0.5B-Instruct Q8_0, 24
+generated tokens:
 
 | resident layers | peak RSS | speed |
 | --- | --- | --- |
@@ -48,46 +78,106 @@ Measured on 2-core AVX2, Qwen2.5-0.5B-Instruct Q8_0, 24 generated tokens:
 
 ## Build
 
-Requires a C17 compiler and make. No external libraries.
+Requires a C17 compiler and `make`. The CPU build has no external
+libraries. Vulkan is detected automatically (via `pkg-config`, `VK_ROOT`,
+or `~/vk-root`); without Vulkan headers the engine still builds and runs
+on CPU.
 
 ```sh
-make            # build/rivulet
-make test       # unit tests: quant kernels, gguf parser, tokenizer
+make                  # build/rivulet
+make test             # unit tests (quants, gguf, tokenizer, chat)
+make build/test_vk    # Vulkan device tests
+./build/test_vk
 ```
+
+Model-dependent tests look for `RIVULET_MODEL`, an argv path, or a file
+under `models/`, and skip cleanly when none is present.
 
 ## Usage
 
 ```sh
-# generation
+# plain generation
 ./build/rivulet -m model.gguf -p "The capital of France is" -n 64
 
-# perplexity of a text file (mean NLL over first 512 tokens)
+# chat (auto-detected template)
+./build/rivulet -m model.gguf --chat -p "What is the capital of France?"
+
+# force a template / system prompt
+./build/rivulet -m model.gguf --template llama3 --system "Be concise." \
+    -p "Explain RoPE in one sentence."
+
+# list built-in templates
+./build/rivulet --list-templates
+
+# perplexity of a text file (mean NLL over the first 512 tokens)
 ./build/rivulet -m model.gguf --perplexity text.txt
 
-# keep 4 layers resident (speed/memory tradeoff)
+# speed/memory tradeoff: keep 4 layers resident
 ./build/rivulet -m model.gguf -p "hello" -r 4
 
 # sampling
 ./build/rivulet -m model.gguf -p "hello" --temp 0.7 --top-p 0.9
+
+# long generation: the KV window slides instead of erroring
+./build/rivulet -m model.gguf -p "..." -c 4096 -n 2000
+
+# Vulkan
+./build/rivulet -m model.gguf -p "hello" --gpu
+./build/rivulet -m model.gguf -p "hello" --hybrid
+
+# multimodal (mmproj + image)
+./build/rivulet -m smolvlm.gguf --mmproj mmproj.gguf \
+    --image photo.png --chat -p "What do you see?"
 ```
 
-Supported models (phase 1): dense **qwen2 / qwen2.5 / qwen3-class** and
-**llama-class** GGUF files. Supported tensor formats: F32, F16, BF16, Q8_0,
-Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K.
+The default runtime context is 8192 tokens (clamped to the model's
+training context) because the KV cache is allocated eagerly; pass `-c`
+to change it.
+
+## Supported models and formats
+
+- **Architectures**: qwen2 / qwen2.5, qwen3, llama 2/3.x, mistral, yi.
+  These families share the same dense tensor layout. Unknown
+  architectures are rejected loudly rather than producing garbage.
+  Qwen2 and Llama are verified end-to-end; qwen3/mistral/yi use the same
+  forward path but were not run end-to-end here (no local model).
+- **Quantization**: F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1,
+  Q2_K, Q3_K, Q4_K, Q5_K, Q6_K.
+- **Chat templates**: raw, ChatML, Llama-3, Mistral, Gemma, Phi-3,
+  Zephyr, Alpaca, with automatic detection from GGUF metadata and
+  vocabulary.
+- **Multimodal**: mmproj GGUF files using the SigLIP + idefics3
+  pixel-shuffle projector layout (SmolVLM2 verified).
+
+## Limitations
+
+- Q2_K model-level generation is still unverified end-to-end (the CPU
+  dequant and Vulkan shader tests pass, but no local q2_k model remains
+  to re-run the full model test).
+- K-quant CPU matvec is dequant-then-F32-dot (correct, slower than the
+  int8 fast paths); direct K-quant SIMD kernels are future work.
+- Chat templates are built-in C builders, not a jinja interpreter.
+- The sliding KV window keeps the newest positions; it is not a paged or
+  quantized KV cache.
+- Vision encoding is naive C and slow (~78 s per image on 2 threads).
+- MoE models and the very large (GLM/DeepSeek/Kimi-class) targets are
+  Phase 3.
+- Validation so far is on lavapipe/llvmpipe; a real-GPU benchmark is
+  still pending.
 
 ## Roadmap
 
-See [ROADMAP.md](ROADMAP.md) for the phased plan:
-phase 2 brings Vulkan compute with pinned-device-memory layer staging;
-phase 3 adds MoE expert-streaming and the big-model targets
-(GLM, DeepSeek, Kimi-class), which are explicitly out of scope for phase 1.
+See [ROADMAP.md](ROADMAP.md). Phase 2 (Vulkan + multimodal) is
+complete apart from real-GPU benchmarking; Phase 3 covers MoE expert
+streaming and big-model targets.
 
 ## Credits
 
 Quant block layouts and dequantization math are byte-compatible with
-[llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), which was also used
-as the correctness oracle for tokenization and perplexity. Unicode category
-tables are generated from the Python `unicodedata` database (Unicode 15.0).
+[llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), which was also
+used as the correctness oracle for tokenization, perplexity, and
+generation. Unicode category tables are generated from the Python
+`unicodedata` database (Unicode 15.0).
 
 ## License
 

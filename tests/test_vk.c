@@ -715,10 +715,6 @@ int main(void) {
                         memcpy(blk + 82, &h, 2);
                     } else if (ts[ti].type == RV_TENSOR_Q3_K) {
                         memcpy(blk + 108, &h, 2);
-                        if (getenv("Q3K_ZERO_HMASK"))
-                            memset(blk, 0, 32);   /* hmask all clear: off always 4 */
-                        if (getenv("Q3K_ONES_HMASK"))
-                            memset(blk, 0xff, 32);/* all bits set: off always 0 */
                     } else if (ts[ti].type == RV_TENSOR_Q5_K) {
                         memcpy(blk, &h, 2);
                         memcpy(blk + 2, &h, 2);
@@ -739,9 +735,6 @@ int main(void) {
                 for (uint64_t r = 0; r < nrows; r++) {
                     double e = fabs((double)out[r] - (double)ref[r]);
                     if (e > maxerr) maxerr = e;
-                    if (e > 1e-3 && ts[ti].type == RV_TENSOR_Q3_K)
-                        printf("  q3_k row %llu: out %.4f ref %.4f (err %.4g)\n",
-                               (unsigned long long)r, out[r], ref[r], e);
                 }
             int ok = rc == 0 && maxerr < 5e-3;
             printf("%s typed %llux%llu: rc=%d maxerr %.6g %s\n", ts[ti].nm,

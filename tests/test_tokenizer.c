@@ -6,7 +6,11 @@
 static int failures = 0;
 
 int main(int argc, char **argv) {
-    const char *path = argc > 1 ? argv[1] : "/home/z/my-project/models/qwen2.5-0.5b-instruct-q8_0.gguf";
+    const char *path = argc > 1 ? argv[1] : getenv("RIVULET_MODEL");
+    if (!path || !*path) {
+        printf("TEST_TOKENIZER: SKIP (no model; set RIVULET_MODEL or pass a path)\n");
+        return 0;
+    }
     const char *text = argc > 2 ? argv[2] : "Hello, world! The quick brown fox jumps over the lazy dog.\n"
         "Numbers: 12345 and 3.14159.\n"
         "Punctuation... with-dashes and_under scores!\n"

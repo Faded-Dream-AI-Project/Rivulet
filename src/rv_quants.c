@@ -245,8 +245,7 @@ static void deq_q3_k(const void *blocks, float *dst, uint64_t n) {
                 for (int l = 0; l < 16; l++)
                     y[nn + j*32 + 16 + l] = dl * ((int8_t)((q[l+16] >> shift) & 3) - ((hm[l+16] & m) ? 0 : 4));
                 shift += 2;
-                m <<= 1;
-                m <<= 1;
+                m <<= 1;   /* one hmask bit per j; 8 bits over the 2 chunks */
             }
             q += 32;
         }

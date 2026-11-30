@@ -1,9 +1,9 @@
 # Rivulet — What Is Implemented
 
-Accurate inventory of the codebase as of Phase 2.7.
-Everything listed here was verified by reading the code and, where
-marked, by running it. Use this file to avoid re-implementing
-something that already exists.
+Accurate inventory of the codebase after Phase 2.8 (last updated
+2026-11-30). Everything listed here exists in the tree; items marked
+**verified** were run against llama.cpp (b12844) as the oracle. Use this
+file to avoid re-implementing something that already exists.
 
 ## Layout
 
@@ -14,7 +14,7 @@ something that already exists.
 - `tests/` — unit + device tests (`make test`, `build/test_vk`)
 - `tools/gen_unicode.py` — generates `src/rv_unicode_data.h`
 - `scripts/` — `spv_bundle.py` (shader bundle), `check_spv_embed.py`
-  (verifies embedded bytes match the .comp files)
+  (verifies embedded bytes match the `.comp` files)
 
 ## GGUF container (`src/rv_gguf.c/.h`)
 
@@ -23,144 +23,208 @@ something that already exists.
 - Tensor types understood: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1,
   Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K
 - `rv_gguf_tensor(gguf, name)` lookup; `nbytes` recomputed from type
+- Typed metadata getters (`u32`, `i32`, `f32`, `bool`, string, and
+  float/string/u32 arrays) with defaults
 
 ## Quant kernels (`src/rv_quants.c/.h`)
 
 - `rv_dequant_row` for ALL of the above types (scalar, exact)
 - Quantized row-matvec `rv_matvec_quant` / `rv_matvec_quant_range`
-  (range = hybrid split): AVX2 int8 (maddubs) fast paths for
+  (range = hybrid split): AVX2 int8 (`maddubs`) fast paths for
   Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 + AVX2 FMA for F32/F16/BF16;
   K-quants (Q2_K..Q6_K) go dequant-to-scratch + F32 dot (correct,
-  slower — direct K-quant AVX2 kernels NOT implemented)
-- `rv_quantize_row_q8_0` (used to quantize activations for int8 dots
-  and in tests)
-- `rv_f16_to_f32` with F16C fast path + correct bit-twiddle fallback
+  slower — direct K-quant AVX2 kernels are not implemented)
+- `rv_quantize_row_q8_0` matches llama.cpp's reference exactly
+  (inverse scale computed before the f16 store)
+- `rv_f16_to_f32` with F16C fast path + correct bit-twiddle fallback,
+  including subnormal renormalisation; `rv_bf16_to_f32`
+- Known-answer regression test for Q3_K in `tests/test_quants.c`
+  (`y[0]`, `y[127]`, `y[128]`, `y[144]`, `y[255]`, and row sum)
 
 ## Model / forward (`src/rv_model.c/.h`)
 
-- Architectures: `qwen2` and `llama` arch classes (RoPE pairing
-  auto-switch: qwen2 = neox split-halves, llama = interleaved NORM)
+- Architecture families: **qwen2**, **qwen3**, **llama**, **mistral**,
+  **yi** (all share the same tensor names / SwiGLU / RMSNorm / GQA
+  layout; they differ in RoPE pairing and qwen3's per-head Q/K norm).
+  qwen2 and llama are end-to-end verified; qwen3/mistral/yi use the same
+  verified forward path but no local model was available to run them
+  end-to-end this session.
+- `rv_model_arch_name()` for CLI/info output
 - Dense transformer forward: RMSNorm, GQA attention, RoPE, SwiGLU
-  FFN, biases optional (qwen2/llama both handled)
+  FFN, optional Q/K/V biases (qwen2) and per-head Q/K RMSNorm (qwen3)
+- RoPE:
+  - qwen2/qwen3: NEOX split-half pairs `(i, i+dim/2)`
+  - llama/mistral/yi: interleaved NORM pairs `(2i, 2i+1)`
+  - `rope_freqs.weight` custom frequency factors are loaded once and
+    applied as `theta / factor[i]` (llama 3.x llama3-scaling ramp;
+    fixes Llama-3.2 models that carry the ramp as a tensor)
+  - `RV_NO_ROPE_FREQS=1` disables the factors for A/B debugging
+- Tied embeddings supported (`output.weight` missing -> `token_embd`)
 - F32 KV cache in system RAM, `[n_layers][max_ctx][n_kv_heads][hd]`
-- Single-token forward AND batched (chunk-of-64) prompt ingest
+- Single-token forward AND batched prompt ingest (chunks of 64); the
+  batch path shares one weight pass across the chunk
+- Embedding lookup handles F32, F16, BF16, and every quant type
+  block-by-block (no fixed scratch-size assumption; works for hidden
+  sizes above 1024)
+- **Sliding KV window / context shift**: absolute RoPE positions keep
+  increasing; when the physical window fills, the oldest half is
+  dropped with one `memmove` per layer (`kv_shift` / `kv_reserve`).
+  Long generations no longer error at `pos >= max_ctx`.
+- Default runtime context is `RV_DEFAULT_CTX` (8192) in the CLI,
+  clamped to the model's training context; `-c` overrides. This avoids
+  eagerly reserving tens of GB for a 128k training context.
 - Sampling: greedy, temperature, top-k, top-p (`rv_model_sample`)
-- **Tied embeddings supported** (`output.weight` missing -> falls
-  back to `token_embd`, same linear layout) — note: early Status.md
-  said "rejected at load"; that is stale, tied models work
-- Context overflow (pos >= max_ctx) is a hard ERROR, no sliding
-  window / eviction yet
-- `rv_model_forward_embd`: forward from raw embeddings (used by the
-  multimodal path to inject image vectors at the `<image>` marker)
+- `rv_model_forward_embd`: forward from raw embeddings (multimodal
+  image-vector injection)
 - Debug env hooks: `RV_DUMP_LOGITS`, `RV_PPL_DEBUG`, `RV_ADD_BOS`,
-  `RV_BOS_ID`, `RV_MM_DEBUG`
+  `RV_BOS_ID`, `RV_MM_DEBUG`, `RV_DEBUG`, `RV_DUMP`, `RV_TRACE`,
+  `RV_NO_ROPE_FREQS`
 
-## Multimodal (`src/rv_mm.c/.h`) — WORKING end-to-end
+## Tokenizer (`src/rv_tokenizer.c/.h`)
 
-- Generic mmproj pipeline: SigLIP-style ViT tower (conv2d patchify +
-  bias, pos-embed, full attention, FFN), idefics3 pixel-shuffle
-  projector + mlp projector — driven by mmproj GGUF metadata
-- `--image FILE --mmproj FILE` CLI; SmolVLM2 verified: image Q&A
-  matches llama.cpp oracle ("rectangle" vs "Rectangles.")
-- Vision encode is naive C (slow ~78 s on 2 threads) — SIMD/batch
-  matmul NOT implemented
+- GPT-2 byte-level BPE with hand-rolled pretokenizers selected from
+  `tokenizer.ggml.pre`:
+  - `qwen2` (default / qwen family)
+  - `llama-bpe` / llama 3 (`\p{N}{1,3}` digit grouping)
+  - `gpt-2` (single-digit grouping)
+- Unicode category tables in `src/rv_unicode_data.h`
+- Merge ranks with a hash map; special-token pre-scan with longest
+  match (`rv_tokenizer_encode_ex`, token types 2/3/4)
+- `rv_tokenizer_decode` (invalid/special -> U+FFFD)
+- Metadata/helpers: `rv_tokenizer_eos`, `_bos`, `_vocab_size`,
+  `_token_text`, `_find_token`, `_pre`, `_add_bos`
+- BOS is added automatically for plain prompts when
+  `tokenizer.ggml.add_bos_token` is true
+- **Verified**: 83/83 token IDs vs llama.cpp on a torture set;
+  Llama-3.2 BPE prompt ids match `llama-tokenize` byte-for-byte;
+  roundtrip is byte-exact
+
+## Chat templates (`src/rv_chat.c/.h`)
+
+- Built-in prompt builders, no jinja interpreter:
+  `raw`, `chatml`, `llama3`, `mistral`, `gemma`, `phi3`, `zephyr`,
+  `alpaca`
+- Auto-detection from the GGUF `tokenizer.chat_template` string plus
+  special-token vocabulary markers and architecture
+- `--chat` enables the detected template; `--template NAME` forces one;
+  `--system TEXT` adds a system turn where supported;
+  `--list-templates` prints the list
+- Per-template stop-token texts (`rv_chat_stop_texts`) so generation
+  stops on `<|im_end|>`, `<|eot_id|>`, `</s>`, `<end_of_turn>`, etc.
+- Verified: Qwen2.5 auto-selects ChatML and answers
+  "The capital of France is Paris."; Llama-3.2 auto-selects `llama3`
+  and answers coherently through `<|eot_id|>`
 
 ## Streaming / memory (`src/rv_stream.c/.h`)
 
-- Whole-file mmap; per-tensor pin/unpin via madvise WILLNEED/
+- Whole-file mmap; per-tensor pin/unpin via `madvise` WILLNEED/
   DONTNEED; LRU ring of resident layers (`-r N`, default 1)
-- Peak RSS on qwen 0.5B q8_0: 418 MiB with ring=1 vs 765 fully
+- Peak RSS on Qwen2.5-0.5B Q8_0: 418 MiB with ring=1 vs 765 MiB fully
   resident
+- Persistent tensors (embeddings, output norm/head, all layer norms)
+  stay pinned; the rest of each layer is brought in on demand
 
 ## Thread pool (`src/rv_pool.c/.h`)
 
 - pthread worker pool, generation-counter broadcast design; used by
-  the quant matvec workers and hybrid CPU halves
+  quant matvec workers and the CPU half of hybrid mode
 
 ## Vulkan backend (`src/rv_vk.c/.h`, `src/rv_vk_stub.c`, `shaders/`)
 
-- Build-optional: Makefile auto-detects Vulkan headers (VK_ROOT,
-  pkg-config, ~/vk-root); stub keeps the interface otherwise
+- Build-optional: Makefile auto-detects Vulkan via `VK_ROOT`,
+  `pkg-config`, or `~/vk-root`; `src/rv_vk_stub.c` keeps the interface
+  when headers are absent
 - Segmented device weight cache: LRU + FNV content hash (first/last
   4 KiB) guarding against host-pointer reuse; free-list allocator;
-  multiple storage segments to dodge 128 MiB maxStorageBufferRange
-  (llvmpipe); over-budget blocks skipped, not failed
+  multiple storage segments to dodge small `maxStorageBufferRange`
+  (llvmpipe); over-budget blocks are skipped, not failed
 - Weights upload once, dispatch from device memory (steady-state
   decode = 100% cache hits); budget default 3 GiB, env
   `RV_VK_BUDGET_MB`
 - Execution modes: `--cpu` (default), `--gpu` (all supported matvecs
   on device), `--hybrid` (row-split GPU-async + CPU-threads overlap,
   self-calibrating split at load), `--vk` = alias for `--gpu`
-- Shaders (one invocation per (row, vector), batch + range via push
-  constants):
+- 13 shaders (one invocation per `(row, vector)`, batch + range via
+  push constants):
   - `rv_vk_matvec_f32.comp` — F32
-  - `rv_vk_matvec_f16.comp` — F16 (in-shader decode, subnormal-correct)
+  - `rv_vk_matvec_f16.comp` — F16 (subnormal-correct in-shader decode)
+  - `rv_vk_matvec_bf16.comp` — BF16
   - `rv_vk_matvec_q8_0.comp` — Q8_0 (34-byte blocks)
-  - `rv_vk_matvec_q4_0.comp` — Q4_0 (18-byte blocks) [Phase 2.6]
-  - `rv_vk_matvec_q4_k.comp` — Q4_K (144-byte super-blocks, 6-bit
-    packed scales) [Phase 2.6]
-  - `rv_vk_matvec_q5_0.comp` — Q5_0 (22-byte blocks, qh bitmap) [2.7]
-  - `rv_vk_matvec_q6_k.comp` — Q6_K (210-byte blocks, signed int8
-    scales, trailing f16 d) [2.7]
-  - `rv_vk_matvec_q4_1.comp` — Q4_1 (20-byte blocks) [2.8, tested]
-  - `rv_vk_matvec_q5_1.comp` — Q5_1 (24-byte blocks) [2.8, tested]
-  - `rv_vk_matvec_bf16.comp` — BF16 [2.8, tested]
-  - `rv_vk_matvec_q5_k.comp` — Q5_K (176B, 6-bit packed scales) [2.8, tested]
-  - `rv_vk_matvec_q2_k.comp` — Q2_K (84B) [2.8, device test OK but
-    q2_k MODEL generation broken on CPU too — open]
-  - `rv_vk_matvec_q3_k.comp` — Q3_K (110B) [2.8, STILL FAILING
-    maxerr 0.35 — hmask mixed-bit path; zero/ones-hmask pass]
-  - Model-side gate routes all 13 types (F32/F16/BF16/Q4_0/Q4_1/
-    Q5_0/Q5_1/Q8_0/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K)
-- Model-side gate (`vktype`) currently allows F32/F16/Q8_0/Q4_0/
-  Q4_K/Q5_0/Q6_K in both single-token and batch paths, with CPU
-  fallback if the device call fails. On qwen q4_k_m this puts the
-  ENTIRE weight set on device (~235 MiB, 2 segments, 100% steady-
-  state cache hits)
-- hf() f16->f32 in-shader decoder is subnormal-correct (this was a
-  real bug: subnormal scales decoded 2x too small; q4_k weights are
-  ~99.7% subnormal scales — see Status.md Phase 2.6)
+  - `rv_vk_matvec_q4_0.comp` — Q4_0 (18-byte blocks)
+  - `rv_vk_matvec_q4_1.comp` — Q4_1 (20-byte blocks)
+  - `rv_vk_matvec_q5_0.comp` — Q5_0 (22-byte blocks, qh bitmap)
+  - `rv_vk_matvec_q5_1.comp` — Q5_1 (24-byte blocks)
+  - `rv_vk_matvec_q4_k.comp` — Q4_K (144-byte super-blocks)
+  - `rv_vk_matvec_q5_k.comp` — Q5_K (176-byte super-blocks)
+  - `rv_vk_matvec_q6_k.comp` — Q6_K (210-byte blocks, signed scales)
+  - `rv_vk_matvec_q2_k.comp` — Q2_K (84-byte super-blocks)
+  - `rv_vk_matvec_q3_k.comp` — Q3_K (110-byte super-blocks,
+    llama.cpp hmask bit layout)
+- Model-side gate routes all 13 types in both single-token and batch
+  paths, with CPU fallback if the device call fails
+- Q3_K hmask fix (Phase 2.8): the shader now uses
+  `bit = chunk*4 + g/2`; the CPU dequant advances the mask once per
+  `j`. `build/test_vk` passes Q3_K random/typed tests (maxerr ~9e-8)
+- F16 decoder in-shader is subnormal-correct (the earlier 2x-too-small
+  subnormal bug is fixed in all shaders)
 
-## Tokenizer (`src/rv_tokenizer.c/.h`)
+## Multimodal (`src/rv_mm.c/.h`)
 
-- GPT-2 byte-level BPE with hand-rolled Qwen2 pretokenizer,
-  unicode category tables, merge ranks
-- `rv_tokenizer_encode` (specials not special),
-  `rv_tokenizer_encode_ex` (specials encode to single ids),
-  `rv_tokenizer_decode` (invalid -> U+FFFD)
-- Verified: 83/83 token ids vs llama.cpp on a torture set;
-  roundtrip byte-exact
+- Generic mmproj pipeline: SigLIP-style ViT tower (conv2d patchify +
+  bias, pos-embed, full attention, FFN), idefics3 pixel-shuffle
+  projector + MLP projector — driven by mmproj GGUF metadata
+- `--image FILE --mmproj FILE` CLI; SmolVLM2-256M verified: image Q&A
+  matches the llama.cpp oracle ("rectangle" vs "Rectangles.")
+- `stb_image` is vendored (header-only) for PNG/JPEG decode
+- Vision encode is naive C (slow, ~78 s on 2 threads); SIMD/batched
+  matmul not implemented
 
 ## CLI (`src/rivulet.c`)
 
 ```
 -m model  -p prompt  -n tokens  -t threads  -c ctx  -r resident-ring
 --temp F  --top-k N  --top-p F
---chat                ChatML (qwen) / SmolVLM2 template
+--chat  --template NAME  --system TEXT  --list-templates
 --cpu | --gpu | --hybrid | --vk (= gpu)
 --image FILE --mmproj FILE
---perplexity FILE     mean NLL over first 512 tokens
+--perplexity FILE     mean NLL over the first 512 tokens
 --info
 ```
 
-## Tests (all passing after Phase 2.7)
+## Tests / verification (Phase 2.8 state)
 
-- `make test`: test_quants, test_gguf, tokenizer roundtrip,
-  83-token qwen vector, special tokens — 5/5
-- `build/test_vk` (needs a Vulkan device, tested on lavapipe):
-  F32 (5 shapes + nvec), F16, Q8_0, Q4_0, Q4_K — typed, row-range,
-  deterministic micros, subnormal probe, engine-capture replay,
-  engine-shape 896x4864, Q5_0 random+micro, Q6_K random+engine-shape
-  — all OK
+- `make test`: test_quants, test_gguf, test_tokenizer, test_special,
+  test_chat — 5/5 pass. Model-dependent tests use `RIVULET_MODEL`,
+  argv, or `models/` and SKIP cleanly when no model is present.
+- `build/test_vk` (Vulkan device, lavapipe in this environment):
+  F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K
+  typed tests, row-range/hybrid, deterministic micros, subnormal probe,
+  engine-capture replay, engine-shape 896x4864, batch (`nvec`) —
+  all OK. Q3_K maxerr 8.94e-08.
+- End-to-end, Qwen2.5-0.5B-Instruct f16:
+  `"The capital of France is"` -> `" Paris. It is the largest city in
+  Europe and the third"`; ChatML -> `"The capital of France is Paris."`
+- End-to-end, Llama-3.2-3B-SAM f16 (28 layers, hidden 3072, 24/8
+  heads, 128k training ctx, `rope_freqs.weight` present):
+  plain -> `" Paris. The capital of Italy is Rome. ..."`;
+  `--chat` (auto llama3) -> `"The capital of France is Paris."`
+- Context shift: `-c 32 -n 60` on Qwen f16 completes without an
+  overflow error (generation ended at EOS after 29 tokens).
+- PPL (Qwen2.5-0.5B-Instruct, historical measurements):
+  Q8_0 9.4721 vs oracle 9.4910; Q4_K_M 9.8192 vs 9.7776.
 
-## Known NOT implemented (don't look for it)
+## Known NOT implemented / open (don't look for it)
 
 - Direct AVX2 K-quant kernels (K-quants dequant then F32-dot)
-- Q3_K shader correctness (hmask bit path; see Status.md 2.8)
-- Context-shift / KV eviction / quantized KV / paged KV
-- MoE architectures, big-model targets (Phase 3)
-- Llama-family chat template (ChatML + SmolVLM2 only)
-- jinja/chat-template reading from GGUF metadata
+- Q2_K **model-level** generation: the CPU dequant mapping and the
+  device shader tests pass, but the previous q2_k model test produced
+  garbage and no q2_k model remains locally to re-run end-to-end.
+  Treat Q2_K end-to-end as unverified until a model is tested.
+- jinja chat-template interpreter (only the eight built-ins)
+- Context shift is a sliding window, not a paged/quantized KV cache;
+  it keeps the newest `max_ctx` positions and re-rotates nothing
+  (absolute RoPE positions are preserved)
+- MoE architectures and big-model targets (Phase 3)
 - Server / interactive REPL mode; CMake build (plain Makefile only)
 - Vision-tower SIMD (naive loops)
-- Real-GPU benchmark (all validation so far on lavapipe/llvmpipe)
+- Real-GPU benchmark (validation so far is on lavapipe/llvmpipe)

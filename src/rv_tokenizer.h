@@ -44,4 +44,14 @@ int32_t rv_tokenizer_bos(const rv_tokenizer *t);
 uint32_t rv_tokenizer_vocab_size(const rv_tokenizer *t);
 const char *rv_tokenizer_token_text(const rv_tokenizer *t, int32_t id);
 
+/* id of a token whose exact text is `text` (e.g. "<|im_end|>"), or -1.
+ * Useful for chat templates and stop sequences. */
+int32_t rv_tokenizer_find_token(const rv_tokenizer *t, const char *text);
+
+/* tokenizer.ggml.pre ("qwen2", "llama-bpe", "gpt-2", ...) */
+const char *rv_tokenizer_pre(const rv_tokenizer *t);
+
+/* tokenizer.ggml.add_bos_token (false when absent) */
+bool rv_tokenizer_add_bos(const rv_tokenizer *t);
+
 #endif

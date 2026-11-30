@@ -15,10 +15,23 @@
 #include "rv_model.h"
 #include "rv_mm.h"
 #include "rv_pool.h"
+#include "rv_chat.h"
 #include "rv_log.h"
 
 #include <getopt.h>
 #include <math.h>
+
+static bool is_stop_token(const rv_tokenizer *tok, rv_chat_template tmpl,
+                          int32_t eos, int32_t id) {
+    if (id == eos)
+        return true;
+    const char *text = rv_tokenizer_token_text(tok, id);
+    const char *const *stops = rv_chat_stop_texts(tmpl);
+    for (; stops && *stops; stops++)
+        if (strcmp(text, *stops) == 0)
+            return true;
+    return false;
+}
 
 static void usage(void) {
     fputs(
@@ -29,12 +42,22 @@ static void usage(void) {
         "  -p, --prompt TEXT      prompt text (default: interactive)\n"
         "  -n, --n-predict N      tokens to generate (default 128)\n"
         "  -t, --threads N        cpu threads (default: all)\n"
-        "  -c, --ctx N            context cap (default: model training ctx)\n"
-        "  -r, --resident N       resident layer ring (default 1, model layers = fully resident)\n"
+        "  -c, --ctx N            context cap (default: 8192, clamped to training ctx)\n"
+        "  -r, --resident N       resident layer ring (default 1; pass layer count for all)\n"
         "  --temp F               sampling temperature (default 0 = greedy)\n"
         "  --top-k N              top-k sampling (default 0 = off)\n"
         "  --top-p F              nucleus sampling cutoff (default 0.95)\n"
-        "  --chat                 apply ChatML template (qwen instruct models)\n"
+        "  --chat                 apply the auto-detected chat template\n"
+        "  --template NAME        chat template: raw chatml llama3 mistral\n"
+        "                         gemma phi3 zephyr alpaca (default: auto)\n"
+        "  --system TEXT          system prompt (chat templates that support it)\n"
+        "  --list-templates       print available chat templates and exit\n"
+        "  --cpu                  CPU only (default)\n"
+        "  --gpu                  run all supported matvecs on the Vulkan device\n"
+        "  --hybrid               split each matvec between GPU and CPU threads\n"
+        "  --vk                   alias for --gpu\n"
+        "  --image FILE           image for a multimodal model (needs --mmproj)\n"
+        "  --mmproj FILE          multimodal projector GGUF\n"
         "  --perplexity FILE      compute perplexity of a text file and exit\n"
         "  --info                 print model info and exit\n"
         "  -h, --help             this help\n",
@@ -53,6 +76,10 @@ int main(int argc, char **argv) {
     float top_p = 0.95f;
     int top_k = 0;
     bool chat_mode = false;
+    bool template_explicit = false;
+    rv_chat_template chat_template = RV_CHAT_RAW;
+    const char *system_prompt = NULL;
+    bool list_templates = false;
     bool use_vk = false;
     rv_vk_mode vk_mode = RV_VK_MODE_GPU;
     const char *image_path = NULL;
@@ -70,6 +97,9 @@ int main(int argc, char **argv) {
         {"top-k", required_argument, NULL, 1004},
         {"top-p", required_argument, NULL, 1001},
         {"chat", no_argument, NULL, 1005},
+        {"template", required_argument, NULL, 1012},
+        {"system", required_argument, NULL, 1013},
+        {"list-templates", no_argument, NULL, 1014},
         {"vk", no_argument, NULL, 1006},
         {"gpu", no_argument, NULL, 1009},
         {"cpu", no_argument, NULL, 1010},
@@ -94,6 +124,16 @@ int main(int argc, char **argv) {
         case 1004: top_k = atoi(optarg); break;
         case 1001: top_p = strtof(optarg, NULL); break;
         case 1005: chat_mode = true; break;
+        case 1012:
+            if (rv_chat_parse(optarg, &chat_template) != 0) {
+                RV_ERROR("unknown chat template '%s' (try --list-templates)", optarg);
+                return 1;
+            }
+            chat_mode = true;
+            template_explicit = true;
+            break;
+        case 1013: system_prompt = optarg; chat_mode = true; break;
+        case 1014: list_templates = true; break;
         case 1006: use_vk = true; vk_mode = RV_VK_MODE_GPU; break;
         case 1009: use_vk = true; vk_mode = RV_VK_MODE_GPU; break;
         case 1010: use_vk = false; break;
@@ -108,6 +148,10 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
+    if (list_templates) {
+        printf("%s\n", rv_chat_template_list());
+        return 0;
+    }
     if (!model_path) {
         usage();
         return 1;
@@ -119,7 +163,9 @@ int main(int argc, char **argv) {
         .nthreads = nthreads > 0 ? nthreads : rv_pool_hw_threads(),
         .rss_budget_bytes = 0,
         .resident_layers = resident,
-        .max_ctx = ctx,
+        /* eager KV allocation: cap the default so a 128k training
+         * context does not reserve tens of GB; -c overrides. */
+        .max_ctx = ctx ? ctx : RV_DEFAULT_CTX,
         .use_vk = use_vk,
         .vk_mode = vk_mode,
         .vk_split = 0.0f,
@@ -134,8 +180,9 @@ int main(int argc, char **argv) {
     uint64_t t1 = rv_now_ms();
 
     fprintf(stderr, "rivulet " RV_VERSION ": %s\n", model_path);
-    fprintf(stderr, "  arch=qwen2-class layers=%u hidden=%u ffn=%u heads=%u kvh=%u hd=%u\n",
-            hp->n_layers, hp->hidden, hp->ffn, hp->n_heads, hp->n_kv_heads, hp->head_dim);
+    fprintf(stderr, "  arch=%s layers=%u hidden=%u ffn=%u heads=%u kvh=%u hd=%u\n",
+            rv_model_arch_name(m), hp->n_layers, hp->hidden, hp->ffn,
+            hp->n_heads, hp->n_kv_heads, hp->head_dim);
     fprintf(stderr, "  vocab=%u ctx_train=%u ctx_run=%u rope=%.1f\n",
             hp->vocab, hp->ctx_train, hp->max_ctx, hp->rope_base);
     fprintf(stderr, "  threads=%d resident_layers=%u  load=%ums  rss=%llu MiB\n",
@@ -227,29 +274,35 @@ int main(int argc, char **argv) {
     int32_t *ids = NULL;
     uint64_t n_ids = 0;
     if (chat_mode) {
-        /* ChatML (qwen2/qwen2.5 instruct):
-         * <|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n */
         if (!prompt) {
             RV_ERROR("--chat requires -p");
             return 1;
         }
-        char buf[65536];
-        int w;
+        if (!template_explicit)
+            chat_template = rv_model_chat_template(m);
+        fprintf(stderr, "  chat template: %s%s\n", rv_chat_name(chat_template),
+                template_explicit ? " (explicit)" : " (auto)");
         if (image_path) {
-            /* smollm vl template: User: {text}<image><end_of_utterance>\nAssistant: */
-            w = snprintf(buf, sizeof buf,
-                         "<|im_start|>User:%s<image><end_of_utterance>\nAssistant:",
-                         prompt);
+            /* SmolVLM2 vision template: the <image> marker is replaced by
+             * the projector embeddings later in this function. */
+            char buf[65536];
+            int w = snprintf(buf, sizeof buf,
+                             "<|im_start|>User:%s<image><end_of_utterance>\nAssistant:",
+                             prompt);
+            if (w < 0 || (size_t)w >= sizeof buf) {
+                RV_ERROR("prompt too long for chat template");
+                return 1;
+            }
+            rv_tokenizer_encode_ex(tok, buf, true, &ids, &n_ids);
         } else {
-            w = snprintf(buf, sizeof buf,
-                         "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n",
-                         prompt);
+            char *buf = NULL;
+            if (rv_chat_build(chat_template, system_prompt, prompt, &buf) != 0) {
+                RV_ERROR("chat template build failed");
+                return 1;
+            }
+            rv_tokenizer_encode_ex(tok, buf, true, &ids, &n_ids);
+            free(buf);
         }
-        if (w < 0 || (size_t)w >= sizeof buf) {
-            RV_ERROR("prompt too long for chat template");
-            return 1;
-        }
-        rv_tokenizer_encode_ex(tok, buf, true, &ids, &n_ids);
     } else if (prompt) {
         rv_tokenizer_encode(tok, prompt, &ids, &n_ids);
     } else {
@@ -257,6 +310,20 @@ int main(int argc, char **argv) {
         rv_tokenizer_encode(tok, def, &ids, &n_ids);
     }
 
+    /* Plain (non-chat) prompts: honour tokenizer.ggml.add_bos_token.
+     * Chat templates already contain their own BOS marker (llama3
+     * <|begin_of_text|>, mistral <s>, gemma <bos>). */
+    if (!chat_mode && rv_tokenizer_add_bos(tok) && n_ids) {
+        int32_t bos = rv_tokenizer_bos(tok);
+        if (bos >= 0 && ids[0] != bos) {
+            int32_t *nid = rv_malloc((n_ids + 1) * sizeof(int32_t));
+            nid[0] = bos;
+            memcpy(nid + 1, ids, n_ids * sizeof(int32_t));
+            free(ids);
+            ids = nid;
+            n_ids += 1;
+        }
+    }
     if (getenv("RV_ADD_BOS") && n_ids) {
         /* prepend BOS token (llama-cli parity test) */
         int64_t bos = atoi(getenv("RV_BOS_ID") ? getenv("RV_BOS_ID") : "1");
@@ -362,6 +429,7 @@ int main(int argc, char **argv) {
     }
 
     /* generate */
+    rv_chat_template stop_tmpl = chat_mode ? chat_template : rv_model_chat_template(m);
     uint64_t gen_t0 = rv_now_ms();
     uint64_t generated = 0;
     int32_t cur = n_ids ? ids[n_ids - 1] : eos;
@@ -391,7 +459,7 @@ int main(int argc, char **argv) {
             next = rv_model_sample(m, temp, top_k, top_p, 0x9E3779B97F4A7C15ull ^ pos);
         else
             next = rv_model_sample(m, 0, 0, 1.0f, 0);
-        if (next == eos || (chat_mode && strcmp(rv_tokenizer_token_text(tok, next), "<|im_end|>") == 0))
+        if (is_stop_token(tok, stop_tmpl, eos, next))
             break;
         char *piece = rv_tokenizer_decode(tok, &next, 1);
         fputs(piece, stdout);

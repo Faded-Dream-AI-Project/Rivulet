@@ -149,11 +149,20 @@ typedef struct txt_entry {
     struct txt_entry *next;
 } txt_entry;
 
+typedef enum {
+    RV_PRE_QWEN2 = 0,      /* \p{N}: one digit per piece */
+    RV_PRE_LLAMA3,         /* \p{N}{1,3}: up to three digits per piece */
+    RV_PRE_GPT2,           /* ?\p{N}+: optional space + all digits */
+} rv_pre_type;
+
 struct rv_tokenizer {
     char **tokens;
     uint8_t *token_type;   /* ggml token types: 1 normal, 2 control, 3 bytes, 4 unused */
     uint32_t n_vocab;
     int32_t eos_id, bos_id;
+    bool add_bos;
+    char pre[32];
+    rv_pre_type pre_type;
     txt_entry **txt_tbl;   /* token text -> id */
     /* merges: pair (id_a, id_b) -> merged id, with rank */
     struct merge_ent {
@@ -239,7 +248,7 @@ static uint32_t cp_at(const char *p, const char *end, int *len) {
     return cp;
 }
 
-static void pretokenize(const char *s, uint64_t n, pieces_t *out) {
+static void pretokenize(const char *s, uint64_t n, rv_pre_type pre, pieces_t *out) {
     uint64_t i = 0;
     while (i < n) {
         /* try contraction branch: '(s|t|re|ve|m|ll|d) case-insensitive pairs */
@@ -309,10 +318,44 @@ static void pretokenize(const char *s, uint64_t n, pieces_t *out) {
                 continue;
         }
 
-        /* branch 3: \p{N} (single number char) */
+        /* GPT-2 keeps a single leading space attached to a digit run
+         * (" ?\p{N}+").  Do that before the generic whitespace branch. */
+        if (pre == RV_PRE_GPT2 && c1 == ' ') {
+            int lnext;
+            uint32_t cnext = cp_at(s + i + 1, s + n, &lnext);
+            if (lnext > 0 && cp_is_number(cnext)) {
+                uint64_t j = i + 1;
+                for (;;) {
+                    int lj;
+                    uint32_t cj = cp_at(s + j, s + n, &lj);
+                    if (lj == 0 || !cp_is_number(cj))
+                        break;
+                    j += (uint64_t)lj;
+                }
+                push_piece(out, i, j - i);
+                i = j;
+                continue;
+            }
+        }
+
+        /* branch 3: numbers.  qwen2 uses \p{N} (one digit), llama3
+         * uses \p{N}{1,3}, GPT-2 uses ?\p{N}+ (whole run, optional
+         * leading space).  This is the main pretokenizer difference
+         * between the Qwen and Llama 3 tokenizer families. */
         if (cp_is_number(c1)) {
-            push_piece(out, i, (uint64_t)l1);
-            i += (uint64_t)l1;
+            uint64_t j = i + (uint64_t)l1;
+            uint64_t max_digits = (pre == RV_PRE_QWEN2) ? 1 : (pre == RV_PRE_LLAMA3 ? 3 : UINT64_MAX);
+            uint64_t ndig = 1;
+            while (ndig < max_digits) {
+                int lj;
+                uint32_t cj = cp_at(s + j, s + n, &lj);
+                if (lj == 0 || !cp_is_number(cj))
+                    break;
+                j += (uint64_t)lj;
+                ndig++;
+            }
+            push_piece(out, i, j - i);
+            i = j;
             continue;
         }
 
@@ -499,6 +542,19 @@ int rv_tokenizer_init(rv_tokenizer **out, const rv_gguf *g) {
     }
     t->eos_id = (int32_t)rv_gguf_get_i32(g, "tokenizer.ggml.eos_token_id", -1);
     t->bos_id = (int32_t)rv_gguf_get_i32(g, "tokenizer.ggml.bos_token_id", -1);
+    t->add_bos = rv_gguf_get_bool(g, "tokenizer.ggml.add_bos_token", false);
+    snprintf(t->pre, sizeof t->pre, "%s",
+             rv_gguf_get_str(g, "tokenizer.ggml.pre", ""));
+    /* Pretokenizer families.  The default is qwen2 (phase-1 behaviour);
+     * llama-bpe differs only in number grouping, GPT-2/SmolLM keep a
+     * leading space on digit runs. */
+    if (strcmp(t->pre, "llama-bpe") == 0)
+        t->pre_type = RV_PRE_LLAMA3;
+    else if (strcmp(t->pre, "gpt-2") == 0 || strcmp(t->pre, "smollm") == 0 ||
+             strcmp(t->pre, "olmo") == 0 || strcmp(t->pre, "stablelm2") == 0)
+        t->pre_type = RV_PRE_GPT2;
+    else
+        t->pre_type = RV_PRE_QWEN2;
 
     /* merges: "A B" -> id of concat(A,B), rank = list index */
     const char **merges = NULL;
@@ -665,13 +721,12 @@ int rv_tokenizer_encode_ex(const rv_tokenizer *t, const char *text,
     uint64_t unused = n;
     (void)unused;
     pieces_t ps = {0};
-    pretokenize(text, n, &ps);
+    pretokenize(text, n, t->pre_type, &ps);
 
-    int32_t *out = rv_malloc((ps.n > 0 ? ps.n : 1) * sizeof(int32_t) + 16);
     uint64_t n_out_local = 0;
     /* upper bound: each piece can explode to many tokens in theory; we grow */
     uint64_t out_cap = ps.n * 2 + 16;
-    out = rv_malloc(out_cap * sizeof(int32_t));
+    int32_t *out = rv_malloc(out_cap * sizeof(int32_t));
 
     char mapbuf[8]; /* utf8 of mapped codepoint, up to 2 bytes needed (cp<=323 -> <=2 bytes) */
     for (uint64_t pi = 0; pi < ps.n; pi++) {
@@ -824,3 +879,8 @@ uint32_t rv_tokenizer_vocab_size(const rv_tokenizer *t) { return t->n_vocab; }
 const char *rv_tokenizer_token_text(const rv_tokenizer *t, int32_t id) {
     return (id >= 0 && (uint32_t)id < t->n_vocab) ? t->tokens[id] : "";
 }
+int32_t rv_tokenizer_find_token(const rv_tokenizer *t, const char *text) {
+    return txt_lookup(t, text, strlen(text));
+}
+const char *rv_tokenizer_pre(const rv_tokenizer *t) { return t->pre; }
+bool rv_tokenizer_add_bos(const rv_tokenizer *t) { return t->add_bos; }

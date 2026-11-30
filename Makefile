@@ -9,7 +9,7 @@ LDFLAGS := -lm -lpthread
 AR      := ar
 
 SRC := src/rv_log.c src/rv_gguf.c src/rv_quants.c src/rv_pool.c \
-       src/rv_stream.c src/rv_tokenizer.c src/rv_model.c src/rv_mm.c
+       src/rv_stream.c src/rv_tokenizer.c src/rv_chat.c src/rv_model.c src/rv_mm.c
 
 # ---- optional Vulkan backend -------------------------------------------
 # Build-time optional, first match wins:
@@ -40,7 +40,9 @@ else
 endif
 
 SPV_HEADERS := src/rv_vk_spv.h
-SPV_SRC := shaders/rv_vk_matvec_f32.comp shaders/rv_vk_matvec_f16.comp shaders/rv_vk_matvec_q8_0.comp
+# every shader is a prerequisite: editing any .comp must regenerate the
+# embedded bundle (a stale bundle caused the q3_k/q6_k false alarms)
+SPV_SRC := $(wildcard shaders/*.comp)
 
 BIN := build/rivulet
 
@@ -72,11 +74,16 @@ build/test_tokenizer: tests/test_tokenizer.c $(SRC) $(VK_SRC) | build
 build/test_special: tests/test_special.c $(SRC) $(VK_SRC) | build
 	$(CC) $(CFLAGS) $(VK_CFLAGS) -o $@ tests/test_special.c $(SRC) $(VK_SRC) $(LDFLAGS) $(VK_LIBS)
 
-test: build/test_quants build/test_gguf build/test_tokenizer build/test_special
+build/test_chat: tests/test_chat.c $(SRC) $(VK_SRC) | build
+	$(CC) $(CFLAGS) $(VK_CFLAGS) -o $@ tests/test_chat.c $(SRC) $(VK_SRC) $(LDFLAGS) $(VK_LIBS)
+
+# Device tests need a Vulkan device; run manually: ./build/test_vk
+test: build/test_quants build/test_gguf build/test_tokenizer build/test_special build/test_chat
 	./build/test_quants
 	./build/test_gguf
 	./build/test_tokenizer
 	./build/test_special
+	./build/test_chat
 
 clean:
 	rm -rf build

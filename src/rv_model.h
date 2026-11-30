@@ -13,11 +13,21 @@
 #include "rv_gguf.h"
 #include "rv_stream.h"
 #include "rv_tokenizer.h"
+#include "rv_chat.h"
+
+/* Default context cap when the CLI does not pass -c.  The KV cache is
+ * allocated eagerly for the whole window, so using a 128k training
+ * context by default would reserve tens of GB on a 3B model.  8k keeps
+ * the "large context in RAM" promise without exploding on small boxes. */
+#define RV_DEFAULT_CTX 8192u
 
 typedef enum {
     RV_ARCH_UNKNOWN = 0,
-    RV_ARCH_QWEN2,
-    RV_ARCH_LLAMA,
+    RV_ARCH_QWEN2,     /* Qwen2 / Qwen2.5: NEOX rope */
+    RV_ARCH_QWEN3,     /* Qwen3: NEOX rope + per-head Q/K RMSNorm */
+    RV_ARCH_LLAMA,     /* Llama 2/3.x: interleaved rope */
+    RV_ARCH_MISTRAL,   /* Mistral/Mixtral dense blocks: llama layout */
+    RV_ARCH_YI,        /* Yi: llama layout */
 } rv_arch;
 
 typedef struct {
@@ -39,6 +49,7 @@ typedef struct {
     const rv_tensor_info *attn_norm, *ffn_norm;
     const rv_tensor_info *attn_q, *attn_k, *attn_v, *attn_o;
     const rv_tensor_info *attn_q_bias, *attn_k_bias, *attn_v_bias;
+    const rv_tensor_info *attn_q_norm, *attn_k_norm;  /* qwen3 per-head norm */
     const rv_tensor_info *ffn_gate, *ffn_up, *ffn_down;
 } rv_layer_tensors;
 
@@ -79,6 +90,8 @@ int32_t rv_model_sample(rv_model *m, float temp, int top_k, float top_p, uint64_
 
 const rv_tokenizer *rv_model_tokenizer(const rv_model *m);
 const rv_hparams   *rv_model_hparams(const rv_model *m);
+const char         *rv_model_arch_name(const rv_model *m);
+rv_chat_template    rv_model_chat_template(const rv_model *m);
 
 /* stats */
 uint64_t rv_model_peak_rss(const rv_model *m);

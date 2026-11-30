@@ -73,6 +73,35 @@ int main(void) {
     CHECK(fabsf(y2[0] - (-7.0f * sum)) / fabsf(sum * 7.0f) < 0.005f, "q4 matvec y0 %f want %f", y2[0], -7.0f * sum);
     CHECK(fabsf(y2[1] - (-12.0f * sum)) / fabsf(sum * 12.0f) < 0.005f, "q4 matvec y1 %f want %f", y2[1], -12.0f * sum);
 
+    /* Q3_K known-answer test: the hmask bit walks once per j (two 16-value
+     * groups share a bit) and continues into the second 128-value chunk.
+     * Expected values were generated independently with the llama.cpp
+     * dequantize_row_q3_K formula.  This catches the old double-shift bug
+     * that made the second half of every super-block wrong. */
+    {
+        rv_q3_k_t b3;
+        memset(&b3, 0, sizeof b3);
+        b3.d = 0x3C00; /* fp16 1.0 */
+        for (int i = 0; i < 32; i++)
+            b3.hmask[i] = (uint8_t)((i * 13 + 7) & 0xff);
+        for (int i = 0; i < 64; i++)
+            b3.qs[i] = (uint8_t)((i * 37 + 11) & 0xff);
+        const uint8_t sc[12] = {0x12,0x34,0x56,0x78,0x9a,0xbc,
+                                0xde,0xf0,0x11,0x22,0x33,0x44};
+        memcpy(b3.scales, sc, 12);
+        float y3[256];
+        rv_dequant_row(RV_TENSOR_Q3_K, &b3, y3, 256);
+        CHECK(y3[0] == -42.0f, "q3_k y[0] = %f", y3[0]);
+        CHECK(y3[127] == -32.0f, "q3_k y[127] = %f", y3[127]);
+        CHECK(y3[128] == 15.0f, "q3_k y[128] = %f", y3[128]);
+        CHECK(y3[144] == 9.0f, "q3_k y[144] = %f", y3[144]);
+        CHECK(y3[255] == 0.0f, "q3_k y[255] = %f", y3[255]);
+        float s3 = 0;
+        for (int i = 0; i < 256; i++)
+            s3 += y3[i];
+        CHECK(fabsf(s3 - 1814.0f) < 1e-3f, "q3_k sum = %f want 1814", s3);
+    }
+
     printf(failures ? "TEST_QUANTS: %d FAILURES\n" : "TEST_QUANTS: OK\n", failures);
     return failures ? 1 : 0;
 }

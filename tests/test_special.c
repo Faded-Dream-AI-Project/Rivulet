@@ -7,11 +7,21 @@
 #include <string.h>
 
 int main(int argc, char **argv) {
-    const char *path = argc > 1 ? argv[1] : "/home/z/my-project/models/qwen2.5-0.5b-instruct-q8_0.gguf";
+    const char *path = argc > 1 ? argv[1] : getenv("RIVULET_MODEL");
+    if (!path || !*path) {
+        printf("TEST_SPECIAL: SKIP (no model; set RIVULET_MODEL or pass a path)\n");
+        return 0;
+    }
     rv_gguf g;
     if (rv_gguf_open(&g, path) != 0) { printf("FAIL open\n"); return 1; }
     rv_tokenizer *t;
     if (rv_tokenizer_init(&t, &g) != 0) { printf("FAIL init\n"); return 1; }
+    if (rv_tokenizer_find_token(t, "<|im_start|>") < 0) {
+        printf("TEST_SPECIAL: SKIP (model has no ChatML tokens)\n");
+        rv_tokenizer_free(t);
+        rv_gguf_close(&g);
+        return 0;
+    }
 
     const char *chat = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n";
     int32_t expect[] = {151644, 872, 198, 13048, 151645, 198, 151644, 77091, 198};
