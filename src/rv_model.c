@@ -231,6 +231,31 @@ static const rv_layer_tensors *layer_resident(rv_model *m, uint32_t l) {
     return &m->layers[l];
 }
 
+/* Warm the device weight cache for a whole layer with one batched upload
+ * so the following matvecs hit instead of streaming tensor-by-tensor.
+ * Only projection weights go through the Vulkan matvec path; norms and
+ * biases stay on the CPU. */
+static void vk_prefetch_layer(rv_model *m, const rv_layer_tensors *lt) {
+    if (!m->vk || m->vk_mode == RV_VK_MODE_OFF)
+        return;
+    const rv_tensor_info *ts[] = {
+        lt->attn_q, lt->attn_k, lt->attn_v, lt->attn_o,
+        lt->ffn_gate, lt->ffn_up, lt->ffn_down,
+    };
+    rv_vk_weight w[sizeof ts / sizeof ts[0]];
+    uint32_t n = 0;
+    for (size_t i = 0; i < sizeof ts / sizeof ts[0]; i++) {
+        if (!ts[i])
+            continue;
+        w[n].host = rv_stream_tensor_data(m->stream, ts[i]);
+        w[n].bytes = ts[i]->nbytes;
+        w[n].type = (int)ts[i]->type;
+        n++;
+    }
+    if (n)
+        rv_vk_prefetch(m->vk, w, n);
+}
+
 /* --- kernels -------------------------------------------------------------- */
 
 static void rms_norm(const float *x, const float *w, float *out, uint64_t n, float eps) {
@@ -505,6 +530,7 @@ static const float *rv_model_forward_rest(rv_model *m, uint64_t pos) {
 
     for (uint32_t l = 0; l < hp->n_layers; l++) {
         const rv_layer_tensors *lt = layer_resident(m, l);
+        vk_prefetch_layer(m, lt);
 
         /* attention norm */
         rms_norm(m->x, rv_stream_tensor_data(m->stream, lt->attn_norm), m->xb, hp->hidden, hp->rms_eps);
@@ -701,6 +727,7 @@ const float *rv_model_forward_batch(rv_model *m, const int32_t *tokens,
 
     for (uint32_t l = 0; l < hp->n_layers; l++) {
         const rv_layer_tensors *lt = layer_resident(m, l);
+        vk_prefetch_layer(m, lt);
 
         /* attention norm (per token) */
         for (uint64_t t = 0; t < T; t++)

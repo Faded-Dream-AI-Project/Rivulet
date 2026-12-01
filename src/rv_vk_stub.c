@@ -26,6 +26,11 @@ void rv_vk_stats(const rv_vk *vk, uint64_t *a, uint64_t *b, uint64_t *c,
     (void)vk; (void)a; (void)b; (void)c; (void)d; (void)e;
 }
 
+int rv_vk_prefetch(rv_vk *vk, const rv_vk_weight *weights, uint32_t n) {
+    (void)vk; (void)weights; (void)n;
+    return -1;
+}
+
 int rv_vk_matvec_typed(rv_vk *vk, int type, const void *W, uint64_t rows,
                        uint64_t cols, const float *x, float *out, uint64_t nvec) {
     (void)vk; (void)type; (void)W; (void)rows; (void)cols; (void)x; (void)out; (void)nvec;

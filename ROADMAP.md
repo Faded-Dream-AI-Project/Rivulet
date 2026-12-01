@@ -27,9 +27,13 @@ tokenizer (83/83 vs llama.cpp), batch ingest, streaming/LRU, sampling.
 - [x] Embedding lookup fixed for F16/quantized embeddings with
       hidden > 1024 (single + batch paths); this was the Llama-3.2
       "!!!" root cause
+- [x] 2.9 GPU weight budget is a hard cap (evict/reuse instead of
+      over-allocating) + per-layer batched prefetch; a 6 GiB f16 3B
+      model streams on a 4 GiB GTX 1050 Ti with no allocation spam
 - [ ] Q2_K model-level generation re-verification (CPU dequant and
       device shader tests pass; no local q2_k model to re-run)
-- [ ] real-GPU benchmark (validation so far on lavapipe/llvmpipe)
+- [ ] real-GPU benchmark (GTX 1050 Ti smoke test done; broader
+      cross-GPU/driver benchmark still pending)
 
 ## Phase 3 — scale
 - MoE architectures, expert streaming, resident routers

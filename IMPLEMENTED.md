@@ -138,9 +138,23 @@ file to avoid re-implementing something that already exists.
   4 KiB) guarding against host-pointer reuse; free-list allocator;
   multiple storage segments to dodge small `maxStorageBufferRange`
   (llvmpipe); over-budget blocks are skipped, not failed
-- Weights upload once, dispatch from device memory (steady-state
-  decode = 100% cache hits); budget default 3 GiB, env
-  `RV_VK_BUDGET_MB`
+- Hard byte budget (`RV_VK_BUDGET_MB`, default 3 GiB, also clamped to
+  90% of the device-local heap). The cache never asks the driver for
+  more VRAM than the budget: once the segments are full it evicts LRU
+  spans and reuses them, so a model larger than VRAM streams layers
+  through a fixed set of segments instead of spamming allocation
+  errors.
+- Per-layer GPU prefetch: at the start of each transformer layer the
+  seven projection weights (q/k/v/o, gate/up/down) are uploaded as one
+  group with a single transfer submission (`rv_vk_prefetch`), then the
+  layer's matvecs hit the cache. This turns ~21 per-tensor uploads per
+  layer into one batched transfer. When a layer is larger than the
+  budget the prefetch is declined and the caller falls back to
+  per-matvec streaming.
+- Models that fit in the budget upload once and stay resident
+  (steady-state decode = 100% cache hits); models larger than the
+  budget stream every token (e.g. a 6 GiB f16 3B model on a 4 GiB
+  GTX 1050 Ti runs at ~0.5 tok/s with no allocation spam).
 - Execution modes: `--cpu` (default), `--gpu` (all supported matvecs
   on device), `--hybrid` (row-split GPU-async + CPU-threads overlap,
   self-calibrating split at load), `--vk` = alias for `--gpu`

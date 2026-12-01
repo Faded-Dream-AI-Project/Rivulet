@@ -38,6 +38,20 @@ void rv_vk_set_weight_budget(rv_vk *vk, uint64_t bytes);
 void rv_vk_stats(const rv_vk *vk, uint64_t *uploads, uint64_t *upload_bytes,
                  uint64_t *cached, uint64_t *hits, uint64_t *misses);
 
+/* One weight tensor for grouped prefetching (e.g. a whole layer). */
+typedef struct {
+    const void *host;
+    uint64_t bytes;
+    int type;
+} rv_vk_weight;
+
+/* Upload a group of weights (one transformer layer) to the device with a
+ * single transfer submission.  The cache still owns the bytes and may
+ * evict older groups; this only batches the transfer and warms the cache
+ * so the following matvecs hit.  Returns 0 if the group is resident, -1
+ * if it does not fit (the caller falls back to per-matvec streaming). */
+int rv_vk_prefetch(rv_vk *vk, const rv_vk_weight *weights, uint32_t n);
+
 /* out[nvec*rows] = W(rows x cols) @ x (nvec vectors, F32 in/out).
  * type = RV_TENSOR_F32/F16/Q8_0 selects the dequant shader.
  * Blocking. Returns -1 if the type/mode is unsupported (caller falls

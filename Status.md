@@ -461,3 +461,47 @@ Q3K_ZERO_HMASK / Q3K_ONES_HMASK bisect knobs were removed from
 13 shaders, tokenizer pretokenizers, chat templates, context shift,
 multimodal, tests, open items). `README.md`, `ROADMAP.md`, and this file
 updated to match.
+
+## Phase 2.8 (session 10) — GPU byte budget + per-layer prefetch
+
+### GPU allocation-error spam fixed
+A 6 GiB f16 model on the 4 GiB GTX 1050 Ti used to grow the weight
+cache until the driver refused, printing `vulkan: allocate
+1073741824 bytes failed` for every tensor. The cache now treats the
+budget as a hard cap:
+
+- `wseg_add` refuses to allocate past `budget` (default 3 GiB, also
+  clamped to 90% of the device-local heap) and sets `wseg_full`.
+- Expected failures are logged once (`weight cache reached budget ...
+  streaming layers through N segments`) via `quiet_alloc`, not per
+  tensor.
+- Once the segments are full the free-list/LRU path evicts and reuses
+  spans instead of trying to allocate more VRAM.
+
+Result: a GPU run now emits a single INFO line and never spams
+allocation errors.
+
+### Layer-at-a-time prefetch / batched upload
+`rv_vk_prefetch()` uploads a whole layer's projection weights
+(q/k/v/o + gate/up/down) with one transfer submission and warms the
+cache, so the layer's matvecs hit. `rv_model.c` calls it after
+`layer_resident()` in both the single-token and batched paths. If the
+group does not fit the budget it returns -1 and the caller falls back
+to the old per-matvec streaming.
+
+### Verification (real GTX 1050 Ti)
+- Llama-3.2-3B-SAM f16, `--gpu`: `"The capital of France is"` ->
+  `" Paris. The capital of Italy is Rome"`; 0.51 tok/s; 1764 tensor
+  uploads (48384 MiB over 8 tokens) with 2880 MiB resident in 3
+  segments; peak RSS 6482 MiB; no allocation errors.
+- Qwen2.5-0.5B f16, `--gpu` (model fits): 168 uploads (682.5 MiB) on
+  the first pass, then 4200 cache hits across the run, 3.63 tok/s.
+- `build/test_vk`: all 13 tensor types OK.
+- `make test`: 5/5 (model tests SKIP without `RIVULET_MODEL`).
+
+### Still open
+- On a model larger than the budget, the sequential layer scan plus
+  LRU gives zero cross-token reuse (classic cyclic thrash), so the
+  whole layer stack is re-streamed every token. Pinning a resident
+  prefix of layers (or using a quantized model) would cut per-token
+  transfer substantially.

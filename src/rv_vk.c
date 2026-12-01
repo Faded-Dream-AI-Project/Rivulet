@@ -105,6 +105,8 @@ struct rv_vk {
      * single storage buffer range, e.g. llvmpipe 128 MiB) */
     struct buf wseg[RV_VK_WSEGMENTS];
     int wseg_n;                /* active segments */
+    int wseg_full;             /* no more segments can be added (budget/VRAM) */
+    int quiet_alloc;           /* suppress expected allocation-failure logs */
     uint64_t wseg_cap;         /* per-segment capacity (bytes) */
     uint64_t wtotal;           /* total cached bytes capacity */
     VkBuffer xbuf, ybuf;
@@ -229,10 +231,11 @@ static int make_buffer(rv_vk *v, uint64_t size, VkBufferUsageFlags usage,
         .memoryTypeIndex = mt,
     };
     if (vkAllocateMemory(v->dev, &ai, NULL, &out->m) != VK_SUCCESS) {
-        RV_ERROR("vulkan: allocate %" PRIu64 " bytes failed (heap %.1f MiB, %s)",
-                 sz, heap_size_for(v, mt) / 1048576.0,
-                 (v->memprops.memoryTypes[mt].propertyFlags &
-                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ? "device-local" : "host");
+        if (!v->quiet_alloc)
+            RV_ERROR("vulkan: allocate %" PRIu64 " bytes failed (heap %.1f MiB, %s)",
+                     sz, heap_size_for(v, mt) / 1048576.0,
+                     (v->memprops.memoryTypes[mt].propertyFlags &
+                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ? "device-local" : "host");
         vkDestroyBuffer(v->dev, out->b, NULL);
         out->b = VK_NULL_HANDLE;
         return -1;
@@ -655,16 +658,39 @@ static int wseg_init(rv_vk *v) {
     v->wseg_n = 1;
     v->wseg_cap = cap;
     v->wtotal = cap;
+    v->wseg_full = 0;
     return 0;
 }
 
-/* add a segment (up to RV_VK_WSEGMENTS); returns 0 ok, -1 no space */
+/* add a segment (up to RV_VK_WSEGMENTS) while staying inside the byte
+ * budget.  This is the key streaming invariant: the cache never asks
+ * the driver for more VRAM than it was told it may use.  When the budget
+ * is exhausted the caller evicts LRU entries and reuses their spans. */
 static int wseg_add(rv_vk *v) {
-    if (v->wseg_n >= RV_VK_WSEGMENTS)
+    if (v->wseg_n >= RV_VK_WSEGMENTS || v->wseg_full)
         return -1;
-    if (make_buffer(v, v->wseg_cap, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                    RV_MEM_DEVICE, &v->wseg[v->wseg_n]) != 0)
+    if (v->wtotal + v->wseg_cap > v->budget) {
+        v->wseg_full = 1;
+        if (v->verbose)
+            RV_INFO("vulkan: weight cache reached budget (%.1f MiB); "
+                    "streaming layers through %d segments",
+                    v->budget / 1048576.0, v->wseg_n);
         return -1;
+    }
+    /* A failed grow is not fatal: the cache can still evict and reuse
+     * the segments it already owns.  Do not spam the log per tensor. */
+    v->quiet_alloc = 1;
+    int rc = make_buffer(v, v->wseg_cap, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                         RV_MEM_DEVICE, &v->wseg[v->wseg_n]);
+    v->quiet_alloc = 0;
+    if (rc != 0) {
+        v->wseg_full = 1;
+        if (v->verbose)
+            RV_INFO("vulkan: cannot grow weight cache beyond %d x %.1f MiB; "
+                    "streaming with eviction",
+                    v->wseg_n, v->wseg_cap / 1048576.0);
+        return -1;
+    }
     v->wseg_n++;
     v->wtotal += v->wseg_cap;
     return 0;
@@ -765,16 +791,45 @@ static int wcache_upload(rv_vk *v, int seg, uint64_t off,
     return 0;
 }
 
-/* fetch the device span of a weight block, uploading it if new.
- * Returns 0 and fills seg/off on success; -1 if it cannot be cached. */
-static int wcache_get(rv_vk *v, const void *host, uint64_t bytes, int type,
-                      int *seg_out, uint64_t *off_out) {
+/* evict the least-recently-used entry and return its span to the free list */
+static void wcache_evict_tail(rv_vk *v) {
+    struct wentry *e = v->lru_tail;
+    if (!e)
+        return;
+    lru_unlink(v, e);
+    v->used -= e->bytes;
+    struct wfree *f = malloc(sizeof(*f));
+    if (f) {
+        f->seg = e->seg;
+        f->off = e->dev_off;
+        f->bytes = e->bytes;
+        f->next = v->free_list;
+        v->free_list = f;
+    }
+    free(e);
+}
+
+/* remove a specific entry (used to roll back a failed group upload) */
+static void wcache_drop(rv_vk *v, struct wentry *e) {
+    if (!e)
+        return;
+    lru_unlink(v, e);
+    v->used -= e->bytes;
+    struct wfree *f = malloc(sizeof(*f));
+    if (f) {
+        f->seg = e->seg;
+        f->off = e->dev_off;
+        f->bytes = e->bytes;
+        f->next = v->free_list;
+        v->free_list = f;
+    }
+    free(e);
+}
+
+static int wcache_lookup(rv_vk *v, const void *host, uint64_t bytes,
+                         int type, uint64_t alloc, int *seg_out,
+                         uint64_t *off_out) {
     uint64_t hsh = whash(host, bytes);
-    /* Device offsets bound through a storage descriptor must be multiples
-     * of minStorageBufferOffsetAlignment. Q8_0 blocks are 34 bytes, so
-     * without padding the next block would be misaligned and the GPU
-     * would read garbage. Round every allocation up to the alignment. */
-    uint64_t alloc = (bytes + v->align - 1) & ~(v->align - 1);
     for (struct wentry *e = v->lru_head; e; e = e->next)
         if (e->host == host && e->type == type && e->bytes == alloc &&
             e->hash == hsh) {
@@ -786,33 +841,13 @@ static int wcache_get(rv_vk *v, const void *host, uint64_t bytes, int type,
             *off_out = e->dev_off;
             return 0;
         }
-    v->misses++;
+    return -1;
+}
 
-    if (wseg_init(v) != 0)
-        return -1;
-    if (alloc > v->wseg_cap || alloc > v->budget) {
-        if (v->verbose && v->misses < 8)
-            RV_WARN("vulkan: weight block %.1f MiB over segment/budget cap, skipped",
-                    bytes / 1048576.0);
-        return -1;
-    }
-
-    /* make room: evict from the LRU tail until the entry fits */
-    while (v->used + alloc > v->budget && v->lru_tail) {
-        struct wentry *e = v->lru_tail;
-        lru_unlink(v, e);
-        v->used -= e->bytes;
-        struct wfree *f = malloc(sizeof(*f));
-        f->seg = e->seg;
-        f->off = e->dev_off;
-        f->bytes = e->bytes;
-        f->next = v->free_list;
-        v->free_list = f;
-        free(e);
-    }
-
-    /* allocate a span: first-fit from the free list, else bump in the
-     * last segment, else add a segment */
+/* allocate a device span: first-fit from the free list, else bump in the
+ * active segment, else add a segment, else evict and retry. */
+static int wcache_alloc_span(rv_vk *v, uint64_t alloc, int *seg_out,
+                             uint64_t *off_out) {
     int seg = -1;
     uint64_t off = UINT64_MAX;
     for (struct wfree **pp = &v->free_list; *pp; pp = &(*pp)->next) {
@@ -835,7 +870,6 @@ static int wcache_get(rv_vk *v, const void *host, uint64_t bytes, int type,
         uint64_t *bump = &v->seg_bump;
         while (v->seg_active < (uint64_t)v->wseg_n &&
                (*bump) + alloc > v->wseg_cap) {
-            /* move to the next segment */
             v->seg_active++;
             (*bump) = 0;
         }
@@ -851,16 +885,7 @@ static int wcache_get(rv_vk *v, const void *host, uint64_t bytes, int type,
         } else {
             /* no more segments: evict to fit and retry first-fit */
             while (v->lru_tail) {
-                struct wentry *e = v->lru_tail;
-                lru_unlink(v, e);
-                v->used -= e->bytes;
-                struct wfree *f = malloc(sizeof(*f));
-                f->seg = e->seg;
-                f->off = e->dev_off;
-                f->bytes = e->bytes;
-                f->next = v->free_list;
-                v->free_list = f;
-                free(e);
+                wcache_evict_tail(v);
                 for (struct wfree **pp = &v->free_list; *pp; pp = &(*pp)->next) {
                     if ((*pp)->bytes >= alloc) {
                         seg = (*pp)->seg;
@@ -879,30 +904,209 @@ static int wcache_get(rv_vk *v, const void *host, uint64_t bytes, int type,
                 if (seg != -1)
                     break;
             }
-            if (seg == -1)
-                return -1;
         }
     }
+    if (seg == -1)
+        return -1;
+    *seg_out = seg;
+    *off_out = off;
+    return 0;
+}
+
+/* reserve a cache slot for a block without uploading it yet. */
+static int wcache_reserve(rv_vk *v, const void *host, uint64_t bytes, int type,
+                          uint64_t alloc, int allow_evict, struct wentry **out) {
+    if (wseg_init(v) != 0)
+        return -1;
+    if (alloc > v->wseg_cap || alloc > v->budget) {
+        if (v->verbose && v->misses < 8)
+            RV_WARN("vulkan: weight block %.1f MiB over segment/budget cap, skipped",
+                    bytes / 1048576.0);
+        return -1;
+    }
+    if (allow_evict)
+        while (v->used + alloc > v->budget && v->lru_tail)
+            wcache_evict_tail(v);
+    if (v->used + alloc > v->budget)
+        return -1;
+
+    int seg;
+    uint64_t off;
+    if (wcache_alloc_span(v, alloc, &seg, &off) != 0)
+        return -1;
 
     struct wentry *e = calloc(1, sizeof(*e));
+    if (!e)
+        return -1;
     e->host = host;
     e->bytes = alloc;
-    e->hash = hsh;
+    e->hash = whash(host, bytes);
     e->seg = seg;
     e->dev_off = off;
     e->type = type;
     e->last_use = ++v->lru_clock;
-    if (wcache_upload(v, seg, off, host, bytes, alloc) != 0) {
-        free(e);
-        return -1;
-    }
     v->used += alloc;
     lru_push_front(v, e);
+    *out = e;
+    return 0;
+}
+
+/* upload a group of reserved entries with one transfer submission.
+ * items/miss_idx/entries have nmiss elements; entries[k] corresponds to
+ * items[miss_idx[k]]. */
+static int wcache_upload_many(rv_vk *v, const rv_vk_weight *items,
+                              const uint32_t *miss_idx,
+                              struct wentry *const *entries, uint32_t nmiss) {
+    uint64_t total = 0;
+    for (uint32_t k = 0; k < nmiss; k++)
+        total += entries[k]->bytes;
+    if (ensure_stage(v, total) != 0)
+        return -1;
+
+    /* lay the host blocks out contiguously in staging, padded to the
+     * descriptor/copy alignment */
+    memset(v->stage_map, 0, total);
+    uint64_t so = 0;
+    for (uint32_t k = 0; k < nmiss; k++) {
+        const rv_vk_weight *w = &items[miss_idx[k]];
+        memcpy((char *)v->stage_map + so, w->host, w->bytes);
+        so += entries[k]->bytes;
+    }
+
+    VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    vkResetCommandBuffer(v->cmd, 0);
+    VKCHK(vkBeginCommandBuffer(v->cmd, &bi), "begin group upload");
+    so = 0;
+    for (uint32_t k = 0; k < nmiss; k++) {
+        VkBufferCopy rc = {
+            .srcOffset = so,
+            .dstOffset = entries[k]->dev_off,
+            .size = entries[k]->bytes,
+        };
+        vkCmdCopyBuffer(v->cmd, v->stage_buf, v->wseg[entries[k]->seg].b, 1, &rc);
+        so += entries[k]->bytes;
+    }
+    VKCHK(vkEndCommandBuffer(v->cmd), "end group upload");
+
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &v->cmd,
+    };
+    VKCHK(vkQueueSubmit(v->queue, 1, &si, v->fence), "submit group upload");
+    VKCHK(vkWaitForFences(v->dev, 1, &v->fence, VK_TRUE, UINT64_MAX),
+          "wait group upload");
+    vkResetFences(v->dev, 1, &v->fence);
+    return 0;
+}
+
+/* fetch the device span of one weight block, uploading it if new.
+ * Returns 0 and fills seg/off on success; -1 if it cannot be cached. */
+static int wcache_get(rv_vk *v, const void *host, uint64_t bytes, int type,
+                      int *seg_out, uint64_t *off_out) {
+    /* Device offsets bound through a storage descriptor must be multiples
+     * of minStorageBufferOffsetAlignment. Q8_0 blocks are 34 bytes, so
+     * without padding the next block would be misaligned and the GPU
+     * would read garbage. Round every allocation up to the alignment. */
+    uint64_t alloc = (bytes + v->align - 1) & ~(v->align - 1);
+    if (wcache_lookup(v, host, bytes, type, alloc, seg_out, off_out) == 0)
+        return 0;
+    v->misses++;
+
+    struct wentry *e = NULL;
+    if (wcache_reserve(v, host, bytes, type, alloc, 1, &e) != 0)
+        return -1;
+    if (wcache_upload(v, e->seg, e->dev_off, host, bytes, alloc) != 0) {
+        wcache_drop(v, e);
+        return -1;
+    }
     v->uploads++;
     v->upload_bytes += bytes;
-    *seg_out = seg;
-    *off_out = off;
+    *seg_out = e->seg;
+    *off_out = e->dev_off;
     return 0;
+}
+
+int rv_vk_prefetch(rv_vk *v, const rv_vk_weight *items, uint32_t n) {
+    if (!v || v->mode == RV_VK_MODE_OFF || !items || n == 0)
+        return -1;
+    if (wseg_init(v) != 0)
+        return -1;
+
+    uint32_t *miss_idx = calloc(n, sizeof(*miss_idx));
+    struct wentry **entries = calloc(n, sizeof(*entries));
+    if (!miss_idx || !entries) {
+        free(miss_idx);
+        free(entries);
+        return -1;
+    }
+
+    uint32_t nmiss = 0;
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t alloc = (items[i].bytes + v->align - 1) & ~(v->align - 1);
+        if (alloc > v->wseg_cap || alloc > v->budget)
+            goto fail;
+        int seg;
+        uint64_t off;
+        if (wcache_lookup(v, items[i].host, items[i].bytes, items[i].type,
+                          alloc, &seg, &off) == 0)
+            continue;
+        v->misses++;
+        miss_idx[nmiss] = i;
+        total += alloc;
+        nmiss++;
+    }
+    if (nmiss == 0) {
+        free(miss_idx);
+        free(entries);
+        return 0;
+    }
+
+    /* A group (layer) larger than the whole cache cannot be batched;
+     * let the caller stream it tensor-by-tensor instead. */
+    if (total > v->budget)
+        goto fail;
+
+    while (v->used + total > v->budget && v->lru_tail)
+        wcache_evict_tail(v);
+    if (v->used + total > v->budget)
+        goto fail;
+
+    uint32_t reserved = 0;
+    for (; reserved < nmiss; reserved++) {
+        const rv_vk_weight *w = &items[miss_idx[reserved]];
+        uint64_t alloc = (w->bytes + v->align - 1) & ~(v->align - 1);
+        if (wcache_reserve(v, w->host, w->bytes, w->type, alloc, 0,
+                           &entries[reserved]) != 0)
+            break;
+    }
+    if (reserved != nmiss) {
+        for (uint32_t k = 0; k < reserved; k++)
+            wcache_drop(v, entries[k]);
+        goto fail;
+    }
+
+    if (wcache_upload_many(v, items, miss_idx, entries, nmiss) != 0) {
+        for (uint32_t k = 0; k < nmiss; k++)
+            wcache_drop(v, entries[k]);
+        goto fail;
+    }
+
+    v->uploads += nmiss;
+    for (uint32_t k = 0; k < nmiss; k++)
+        v->upload_bytes += items[miss_idx[k]].bytes;
+    free(miss_idx);
+    free(entries);
+    return 0;
+
+fail:
+    free(miss_idx);
+    free(entries);
+    return -1;
 }
 
 /* --- dispatch ------------------------------------------------------------ */

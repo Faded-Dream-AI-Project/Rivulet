@@ -67,6 +67,14 @@ This gives a hard RSS bound: model bytes resident ≈ N layers +
 embeddings + output head, while a large KV cache (context) can safely
 own the rest of RAM.
 
+On the GPU the same idea applies to VRAM. `--gpu` keeps weights in a
+segmented device cache with a hard byte budget (`RV_VK_BUDGET_MB`,
+default 3 GiB, clamped to 90% of the device-local heap). When a layer
+is needed it is uploaded as one batched transfer and its matvecs run
+from VRAM; when the budget is full the least-recently-used spans are
+reused. A model that fits stays resident (100% cache hits); a model
+larger than VRAM streams layers without ever over-allocating.
+
 Measured on a 2-core AVX2 machine, Qwen2.5-0.5B-Instruct Q8_0, 24
 generated tokens:
 
@@ -162,8 +170,12 @@ to change it.
 - Vision encoding is naive C and slow (~78 s per image on 2 threads).
 - MoE models and the very large (GLM/DeepSeek/Kimi-class) targets are
   Phase 3.
-- Validation so far is on lavapipe/llvmpipe; a real-GPU benchmark is
-  still pending.
+- A model larger than the GPU weight budget streams its layers every
+  token: a 6 GiB f16 3B model on a 4 GiB GTX 1050 Ti runs at ~0.5
+  tok/s. It does not error or over-allocate, but it is transfer-bound;
+  quantized weights fit far more of the model and run much faster.
+- Device validation covers lavapipe/llvmpipe plus a GTX 1050 Ti
+  (Vulkan 1.3); broader GPU/driver coverage is still welcome.
 
 ## Roadmap
 
