@@ -21,7 +21,7 @@ against llama.cpp as the reference oracle. Current coverage:
 
 | Area | What works |
 | --- | --- |
-| Architectures | qwen2 / qwen2.5, qwen3, llama 2/3.x, mistral, yi |
+| Architectures | qwen2 / qwen2.5, qwen3, qwen3.5 (`qwen35` hybrid), llama 2/3.x, mistral, yi |
 | Tensor formats | F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K |
 | Prompt ingest | single-token and batched (chunks of 64) |
 | Sampling | greedy, temperature, top-k, top-p |
@@ -43,6 +43,8 @@ against llama.cpp as the reference oracle. Current coverage:
 | Greedy "The capital of France is" (Llama-3.2-3B f16) | " Paris. The capital of Italy is Rome..." | " Paris." |
 | Chat, Qwen auto-ChatML | "The capital of France is Paris." | same |
 | Chat, Llama-3.2 auto-Llama-3 | "The capital of France is Paris." | coherent |
+| Greedy 60 tokens, Qwen3.5-4B Q4_K_M | identical text | reference |
+| Mistral-7B / Yi-1.5-6B SPM prompts | " Paris...", "The capital of France is Paris" | coherent |
 | Context shift, `-c 32 -n 60` | completes, no overflow error | — |
 | Peak RSS, Qwen2.5-0.5B Q8_0, ring = 1 | **418 MiB** | 765 MiB (all resident) |
 
@@ -144,12 +146,18 @@ to change it.
 
 ## Supported models and formats
 
-- **Architectures**: qwen2 / qwen2.5, qwen3, llama 2/3.x, mistral, yi.
-  These families share the same dense tensor layout. Unknown
-  architectures are rejected loudly rather than producing garbage.
-  Qwen2.5, Llama 3.x, Mistral and Yi are verified end-to-end; qwen3
-  uses the same forward path but was not run end-to-end here (no local
-  model).
+- **Architectures**: qwen2 / qwen2.5, qwen3, llama 2/3.x, mistral, yi,
+  and qwen3.5 (`qwen35`). The first five share one dense tensor layout;
+  unknown architectures are rejected loudly rather than producing
+  garbage. Qwen2.5, Llama 3.x, Mistral and Yi are verified end-to-end;
+  qwen3 uses the same forward path but was not run end-to-end here.
+- **Qwen3.5 hybrid** (`qwen35`): GatedDeltaNet linear-attention layers
+  interleaved with periodic full attention, fused QKV + gate
+  projections, causal conv + SiLU, per-head L2 norm, delta-rule
+  recurrent state, and a per-head output gate. Verified token-for-token
+  against llama.cpp on Qwen3.5-4B-Q4_K_M (60-token greedy match). Only
+  the full-attention layers allocate KV cache; the rest keep compact
+  recurrent state in RAM. MTP draft layers are skipped.
 - **Quantization**: F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1,
   Q2_K, Q3_K, Q4_K, Q5_K, Q6_K.
 - **Chat templates**: raw, ChatML, Llama-3, Mistral, Gemma, Phi-3,

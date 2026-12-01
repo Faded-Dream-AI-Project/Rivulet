@@ -35,8 +35,9 @@ tokenizer (83/83 vs llama.cpp), batch ingest, streaming/LRU, sampling.
 - [x] SentencePiece tokenizer support (`model="llama"`: score-based
       BPE, U+2581 normalisation, `<0xXX>` byte fallback); Mistral and
       Yi now produce correctly spaced text
-- [ ] qwen35 (hybrid SSM + attention) architecture — Qwen3.5-4B and
-      Qwen3.8-27B challenge models
+- [x] qwen35 (hybrid GatedDeltaNet + full attention) architecture:
+      Qwen3.5-4B verified token-for-token vs llama.cpp; the 27B file
+      uses the same code path (Q8_0/BF16/F32, MTP layer skipped)
 - [ ] inkling2_loop (MoE + looped blocks + relative attn + SITU)
       architecture — Inkling-2-Mini-26B challenge model
 - [ ] real-GPU benchmark (GTX 1050 Ti smoke test done; broader
@@ -44,7 +45,18 @@ tokenizer (83/83 vs llama.cpp), batch ingest, streaming/LRU, sampling.
 
 ## Phase 3 — scale
 - MoE architectures, expert streaming, resident routers
+  (llama.cpp has an `inkling2_loop` reference; the 26B MoE is the next
+  architecture target)
 - Big-model targets (GLM/DeepSeek/Kimi class)
+- **GPU dispatch overhead**: the GTX 1050 Ti run of Qwen3.5-4B is slower
+  than CPU (0.53 vs 0.89 tok/s) even with every weight resident, because
+  a token issues ~249 synchronous matvec submissions. Batch independent
+  projections (q|k|v, gate|up, alpha|beta) and/or keep work on the
+  device across a whole layer before waiting. The LM head is now routed
+  through the same path (it was the dominant CPU cost).
+- **Async layer pipeline**: double-buffer two device layer slots and
+  upload layer N+1 on a transfer queue while layer N computes
+  (`max(load, compute)` instead of `load + compute`).
 - Direct AVX2 K-quant kernels (remove dequant-to-scratch)
 - Quantized KV / paged KV; tied-embedding numerics audit
 - Vision-tower SIMD / batched matmul (currently ~78 s/encode)

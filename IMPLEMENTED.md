@@ -46,21 +46,52 @@ file to avoid re-implementing something that already exists.
 - Architecture families: **qwen2**, **qwen3**, **llama**, **mistral**,
   **yi** (all share the same tensor names / SwiGLU / RMSNorm / GQA
   layout; they differ in RoPE pairing and qwen3's per-head Q/K norm).
-  qwen2 and llama are end-to-end verified; qwen3/mistral/yi use the same
-  verified forward path but no local model was available to run them
-  end-to-end this session.
+- **qwen35** (`general.architecture="qwen35"`): Qwen3.5 hybrid
+  GatedDeltaNet + periodic full attention. Implemented and verified
+  token-for-token against llama.cpp on Qwen3.5-4B-Q4_K_M (60-token
+  greedy generations match exactly). Details:
+  - layer type from `full_attention_interval`: every Nth layer is full
+    attention, the rest are linear attention (`qwen35.ssm.*`)
+  - full attention: fused `attn_q` emits interleaved `[q | gate]` per
+    head, optional per-head Q/K RMSNorm, sigmoid output gate, IMROPE
+    (text-only reduces to NeoX over the first `rope.dimension_count`
+    channels, 64 for this family; the remaining head dims pass through)
+  - linear attention: fused `attn_qkv` (q|k|v) + `attn_gate` (z),
+    causal depthwise `ssm_conv1d` + SiLU over the q|k|v channels,
+    per-key-head L2 norm, softplus/log-sigmoid decay gate
+    (`ssm_alpha + ssm_dt`, scaled by `ssm_a`), per-value-head
+    `head_dim x head_dim` delta-rule recurrence (`ssm_beta`), then
+    RMSNorm gated by `silu(z)` (`ssm_norm`) and `ssm_out`
+  - no separate pre-FFN norm: `post_attention_norm` normalises the
+    post-attention residual and feeds the SwiGLU FFN
+  - recursive state (conv history + delta-net matrices) lives in RAM;
+    only the 1-in-N full-attention layers get a KV-cache slot, so a
+    4B model uses 48 MiB of recurrence state and 8 KV layers instead
+    of 32
+  - MTP/NextN draft layers (`nextn_predict_layers`) are excluded from
+    the executed stack (no speculative decoding yet)
+  - batched prompt ingest processes tokens sequentially (the recurrent
+    state is inherently sequential); only the last token runs the LM head
+- qwen2 and llama are end-to-end verified; qwen3/mistral/yi use the same
+  verified forward path and Mistral/Yi are verified with SPM prompts.
 - `rv_model_arch_name()` for CLI/info output
 - Dense transformer forward: RMSNorm, GQA attention, RoPE, SwiGLU
   FFN, optional Q/K/V biases (qwen2) and per-head Q/K RMSNorm (qwen3)
+- The LM head now goes through the same device-capable projection path
+  as layer weights (when the head fits the device budget this removes
+  the largest per-token CPU cost; it is still tied-embedding aware)
 - RoPE:
   - qwen2/qwen3: NEOX split-half pairs `(i, i+dim/2)`
+  - qwen35: NeoX over the first `n_rot` dims only (IMROPE text path)
   - llama/mistral/yi: interleaved NORM pairs `(2i, 2i+1)`
   - `rope_freqs.weight` custom frequency factors are loaded once and
     applied as `theta / factor[i]` (llama 3.x llama3-scaling ramp;
     fixes Llama-3.2 models that carry the ramp as a tensor)
   - `RV_NO_ROPE_FREQS=1` disables the factors for A/B debugging
 - Tied embeddings supported (`output.weight` missing -> `token_embd`)
-- F32 KV cache in system RAM, `[n_layers][max_ctx][n_kv_heads][hd]`
+- F32 KV cache in system RAM, `[kv_layers][max_ctx][n_kv_heads][hd]`
+  (`kv_layers` is `n_layers` for dense models and only the full-attention
+  layers for qwen35)
 - Single-token forward AND batched prompt ingest (chunks of 64); the
   batch path shares one weight pass across the chunk
 - Embedding lookup handles F32, F16, BF16, and every quant type

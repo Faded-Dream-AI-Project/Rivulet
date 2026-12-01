@@ -36,11 +36,33 @@ struct rv_model {
     float *ffn_gate, *ffn_up, *ffn_down_out;
     float *logits;
 
-    /* kv cache [n_layers][max_ctx][n_kv_heads][head_dim] */
+    /* kv cache [kv_layers][max_ctx][n_kv_heads][head_dim].
+     * Only layers that use full attention get a slot (qwen35 has hybrid
+     * layers whose KV cache would otherwise waste gigabytes). */
     float *kv_k, *kv_v;
+    int32_t *kv_layer_index;   /* layer -> kv slot, -1 if no cache */
+    uint32_t kv_layers;
     uint64_t kv_layer_stride_k, kv_layer_stride_v;
     uint64_t kv_pos;        /* absolute position of the next write (info) */
     uint64_t kv_start;      /* absolute position stored in physical slot 0 */
+
+    /* --- qwen35 hybrid linear-attention state ------------------------- */
+    int32_t *lin_layer_index;  /* layer -> ssm slot, -1 if full attention */
+    uint32_t n_linear;
+    float *ssm_state;          /* [n_linear][nv][hv][hv] recurrence state */
+    float *ssm_conv;           /* [n_linear][d_conv-1][conv_dim] history */
+    uint64_t ssm_state_stride; /* floats per linear slot */
+    uint64_t ssm_conv_stride;  /* floats per linear slot */
+
+    /* qwen35 scratch */
+    float *qgate;              /* full-attn q|gate projection (2*nq*hd) */
+    float *attn_gate;          /* gate half (nq*hd) */
+    float *lin_qkv;            /* linear q|k|v projection (conv_dim) */
+    float *lin_z;              /* linear value gate (value_dim) */
+    float *lin_alpha, *lin_beta; /* per value head */
+    float *lin_conv;           /* conv+silu output (conv_dim) */
+    float *lin_out;            /* delta-net output (value_dim) */
+    float *lin_delta;          /* per-head row scratch (hv) */
 
     /* streaming ring */
     uint32_t resident_layers;   /* ring size */
@@ -83,6 +105,7 @@ static int arch_from_name(const char *a, rv_arch *out) {
     else if (strcmp(a, "llama") == 0)       *out = RV_ARCH_LLAMA;
     else if (strcmp(a, "mistral") == 0)     *out = RV_ARCH_MISTRAL;
     else if (strcmp(a, "yi") == 0)          *out = RV_ARCH_YI;
+    else if (strcmp(a, "qwen35") == 0)      *out = RV_ARCH_QWEN35;
     else return -1;
     return 0;
 }
@@ -91,7 +114,7 @@ static int load_hparams(rv_model *m) {
     const char *arch = rv_gguf_get_str(&m->gguf, "general.architecture", "");
     if (arch_from_name(arch, &m->arch) != 0) {
         RV_ERROR("unsupported architecture '%s' (supported: qwen2, qwen3, "
-                 "llama, mistral, yi)", arch);
+                 "llama, mistral, yi, qwen35)", arch);
         return -1;
     }
     snprintf(m->arch_name, sizeof m->arch_name, "%s", arch);
@@ -120,6 +143,39 @@ static int load_hparams(rv_model *m) {
     if (hp->rms_eps == 0)
         hp->rms_eps = 1e-5f;
     GETU("context_length", hp->ctx_train);
+
+    const int is_qwen35 = (m->arch == RV_ARCH_QWEN35);
+    if (is_qwen35) {
+        GETU("ssm.conv_kernel", hp->ssm_d_conv);
+        GETU("ssm.inner_size", hp->ssm_d_inner);
+        GETU("ssm.state_size", hp->ssm_d_state);
+        GETU("ssm.time_step_rank", hp->ssm_dt_rank);
+        GETU("ssm.group_count", hp->ssm_n_group);
+        GETU("full_attention_interval", hp->full_attn_interval);
+        GETU("rope.dimension_count", hp->n_rot);
+        if (hp->full_attn_interval == 0)
+            hp->full_attn_interval = 4;
+        if (hp->n_rot == 0)
+            hp->n_rot = hp->head_dim;
+        /* The MTP/NextN draft block is stored as one extra decoder layer
+         * after the trunk.  We do not implement speculative decoding yet,
+         * so drop it from the executed stack (block_count includes it). */
+        uint32_t nextn = rv_gguf_get_u32(&m->gguf, "qwen35.nextn_predict_layers", 0);
+        if (nextn < hp->n_layers)
+            hp->n_layers -= nextn;
+        if (hp->ssm_d_conv < 1 || hp->ssm_d_state == 0 ||
+            hp->ssm_dt_rank == 0 || hp->ssm_n_group == 0 ||
+            hp->ssm_d_inner == 0) {
+            RV_ERROR("qwen35: incomplete SSM hyperparameters");
+            return -1;
+        }
+        RV_INFO("qwen35 hybrid: %u trunk layers, %u full-attn every %u; "
+                "ssm conv=%u inner=%u state=%u v_heads=%u k_heads=%u rope=%u",
+                hp->n_layers, hp->n_layers, hp->full_attn_interval,
+                hp->ssm_d_conv, hp->ssm_d_inner, hp->ssm_d_state,
+                hp->ssm_dt_rank, hp->ssm_n_group, hp->n_rot);
+    }
+
     /* Allocate the KV cache for the requested window, but never beyond
      * the model's training context (we have no rope-scaling override). */
     if (hp->max_ctx == 0)
@@ -153,21 +209,48 @@ static int load_hparams(rv_model *m) {
     m->layers = rv_calloc(hp->n_layers, sizeof(rv_layer_tensors));
     for (uint32_t l = 0; l < hp->n_layers; l++) {
         rv_layer_tensors *lt = &m->layers[l];
+        lt->linear_slot = -1;
         char n[96];
         int rc = 0;
         rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_norm.weight", l), n), &lt->attn_norm);
-        rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.ffn_norm.weight", l), n), &lt->ffn_norm);
-        rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_q.weight", l), n), &lt->attn_q);
-        rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_k.weight", l), n), &lt->attn_k);
-        rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_v.weight", l), n), &lt->attn_v);
-        rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_output.weight", l), n), &lt->attn_o);
-        /* biases are optional (qwen2 has none; llama does) */
-        tget(m, (snprintf(n, sizeof n, "blk.%u.attn_q.bias", l), n), &lt->attn_q_bias);
-        tget(m, (snprintf(n, sizeof n, "blk.%u.attn_k.bias", l), n), &lt->attn_k_bias);
-        tget(m, (snprintf(n, sizeof n, "blk.%u.attn_v.bias", l), n), &lt->attn_v_bias);
-        /* qwen3 adds per-head RMSNorm on Q/K (optional for everyone else) */
-        tget(m, (snprintf(n, sizeof n, "blk.%u.attn_q_norm.weight", l), n), &lt->attn_q_norm);
-        tget(m, (snprintf(n, sizeof n, "blk.%u.attn_k_norm.weight", l), n), &lt->attn_k_norm);
+        if (is_qwen35) {
+            /* qwen35 has no pre-FFN norm: post_attention_norm plays that
+             * role (applied after the attention residual). */
+            rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.post_attention_norm.weight", l), n),
+                       &lt->ffn_norm);
+            lt->is_linear = ((l + 1) % hp->full_attn_interval) != 0;
+            if (lt->is_linear) {
+                rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_qkv.weight", l), n), &lt->attn_qkv);
+                rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_gate.weight", l), n), &lt->attn_gate);
+                rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.ssm_conv1d.weight", l), n), &lt->ssm_conv1d);
+                rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.ssm_dt.bias", l), n), &lt->ssm_dt);
+                rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.ssm_alpha.weight", l), n), &lt->ssm_alpha);
+                rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.ssm_beta.weight", l), n), &lt->ssm_beta);
+                rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.ssm_a", l), n), &lt->ssm_a);
+                rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.ssm_norm.weight", l), n), &lt->ssm_norm);
+                rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.ssm_out.weight", l), n), &lt->ssm_out);
+            } else {
+                rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_q.weight", l), n), &lt->attn_q);
+                rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_k.weight", l), n), &lt->attn_k);
+                rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_v.weight", l), n), &lt->attn_v);
+                rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_output.weight", l), n), &lt->attn_o);
+                rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_q_norm.weight", l), n), &lt->attn_q_norm);
+                rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_k_norm.weight", l), n), &lt->attn_k_norm);
+            }
+        } else {
+            rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.ffn_norm.weight", l), n), &lt->ffn_norm);
+            rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_q.weight", l), n), &lt->attn_q);
+            rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_k.weight", l), n), &lt->attn_k);
+            rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_v.weight", l), n), &lt->attn_v);
+            rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.attn_output.weight", l), n), &lt->attn_o);
+            /* biases are optional (qwen2 has none; llama does) */
+            tget(m, (snprintf(n, sizeof n, "blk.%u.attn_q.bias", l), n), &lt->attn_q_bias);
+            tget(m, (snprintf(n, sizeof n, "blk.%u.attn_k.bias", l), n), &lt->attn_k_bias);
+            tget(m, (snprintf(n, sizeof n, "blk.%u.attn_v.bias", l), n), &lt->attn_v_bias);
+            /* qwen3 adds per-head RMSNorm on Q/K (optional for everyone else) */
+            tget(m, (snprintf(n, sizeof n, "blk.%u.attn_q_norm.weight", l), n), &lt->attn_q_norm);
+            tget(m, (snprintf(n, sizeof n, "blk.%u.attn_k_norm.weight", l), n), &lt->attn_k_norm);
+        }
         rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.ffn_gate.weight", l), n), &lt->ffn_gate);
         rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.ffn_up.weight", l), n), &lt->ffn_up);
         rc |= tget(m, (snprintf(n, sizeof n, "blk.%u.ffn_down.weight", l), n), &lt->ffn_down);
@@ -201,6 +284,8 @@ static void ring_push(rv_model *m, uint32_t layer) {
                 lt->attn_o, lt->attn_q_bias, lt->attn_k_bias, lt->attn_v_bias,
                 lt->attn_q_norm, lt->attn_k_norm,
                 lt->ffn_gate, lt->ffn_up, lt->ffn_down,
+                lt->attn_qkv, lt->attn_gate, lt->ssm_conv1d, lt->ssm_dt,
+                lt->ssm_alpha, lt->ssm_beta, lt->ssm_a, lt->ssm_norm, lt->ssm_out,
             };
             for (size_t i = 0; i < sizeof ts / sizeof ts[0]; i++)
                 if (ts[i])
@@ -215,6 +300,8 @@ static void ring_push(rv_model *m, uint32_t layer) {
         lt->attn_o, lt->attn_q_bias, lt->attn_k_bias, lt->attn_v_bias,
         lt->attn_q_norm, lt->attn_k_norm,
         lt->ffn_gate, lt->ffn_up, lt->ffn_down,
+        lt->attn_qkv, lt->attn_gate, lt->ssm_conv1d, lt->ssm_dt,
+        lt->ssm_alpha, lt->ssm_beta, lt->ssm_a, lt->ssm_norm, lt->ssm_out,
     };
     for (size_t i = 0; i < sizeof ts / sizeof ts[0]; i++)
         if (ts[i])
@@ -240,6 +327,7 @@ static void vk_prefetch_layer(rv_model *m, const rv_layer_tensors *lt) {
         return;
     const rv_tensor_info *ts[] = {
         lt->attn_q, lt->attn_k, lt->attn_v, lt->attn_o,
+        lt->attn_qkv, lt->attn_gate, lt->ssm_out,
         lt->ffn_gate, lt->ffn_up, lt->ffn_down,
     };
     rv_vk_weight w[sizeof ts / sizeof ts[0]];
@@ -346,7 +434,7 @@ static void kv_shift(rv_model *m, uint64_t shift) {
     const rv_hparams *hp = &m->hp;
     uint64_t per_pos = (uint64_t)hp->n_kv_heads * hp->head_dim;
     uint64_t keep = hp->max_ctx - shift;
-    for (uint32_t l = 0; l < hp->n_layers; l++) {
+    for (uint32_t l = 0; l < m->kv_layers; l++) {
         float *k = m->kv_k + (uint64_t)l * m->kv_layer_stride_k;
         float *v = m->kv_v + (uint64_t)l * m->kv_layer_stride_v;
         memmove(k, k + shift * per_pos, keep * per_pos * sizeof(float));
@@ -377,7 +465,7 @@ static int kv_reserve(rv_model *m, uint64_t pos0, uint64_t pos1) {
     uint64_t shift = new_start - m->kv_start;
     if (shift >= hp->max_ctx) {
         /* Jumped so far ahead that no cached position overlaps: reset. */
-        uint64_t bytes = (uint64_t)hp->n_layers * m->kv_layer_stride_k * sizeof(float);
+        uint64_t bytes = (uint64_t)m->kv_layers * m->kv_layer_stride_k * sizeof(float);
         memset(m->kv_k, 0, bytes);
         memset(m->kv_v, 0, bytes);
         m->kv_start = pos0;
@@ -439,6 +527,7 @@ bias:;
 }
 
 static const float *rv_model_forward_rest(rv_model *m, uint64_t pos);
+static const float *qwen35_forward_rest(rv_model *m, uint64_t pos, int emit_logits);
 
 static void dbg_stats(const char *tag, const float *v, uint64_t n) {
     static int enabled = -1;
@@ -471,44 +560,47 @@ static void dbg_stats(const char *tag, const float *v, uint64_t n) {
     }
 }
 
-const float *rv_model_forward(rv_model *m, int32_t token, uint64_t pos) {
+/* Load one token's embedding into m->x. */
+static void embed_token(rv_model *m, int32_t token) {
     /* embedding: token_embd is (hidden, vocab) row-major -> token t's
      * embedding is the contiguous slice [t*hidden, t*hidden+hidden) */
-    {
-        const rv_tensor_info *te = m->tok_embd;
-        const void *base = rv_stream_tensor_data(m->stream, te);
-        const uint64_t n = m->hp.hidden;
-        if (te->type == RV_TENSOR_F32) {
-            const float *src = (const float *)base + (uint64_t)token * n;
-            memcpy(m->x, src, n * sizeof(float));
-        } else if (te->type == RV_TENSOR_F16 || te->type == RV_TENSOR_BF16) {
-            const uint16_t *src = (const uint16_t *)base + (uint64_t)token * n;
-            for (uint64_t i = 0; i < n; i++)
-                m->x[i] = (te->type == RV_TENSOR_BF16) ? rv_bf16_to_f32(src[i])
-                                                       : rv_f16_to_f32(src[i]);
-        } else {
-            /* Quantized embeddings: walk block-by-block straight into x.
-             * The row can be much larger than one block, so never dequant
-             * more than a single block into scratch. */
-            uint64_t bs, bb;
-            rv_quant_shape(te->type, &bs, &bb);
-            const uint64_t start = (uint64_t)token * n;
-            const char *p = (const char *)base + (start / bs) * bb;
-            uint64_t done = 0, off = start % bs;
-            float tmp[256];   /* largest supported block is 256 elements */
-            while (done < n) {
-                uint64_t take = bs - off;
-                if (take > n - done)
-                    take = n - done;
-                rv_dequant_row(te->type, p, tmp, bs);
-                memcpy(m->x + done, tmp + off, take * sizeof(float));
-                done += take;
-                off = 0;
-                p += bb;
-            }
+    const rv_tensor_info *te = m->tok_embd;
+    const void *base = rv_stream_tensor_data(m->stream, te);
+    const uint64_t n = m->hp.hidden;
+    if (te->type == RV_TENSOR_F32) {
+        const float *src = (const float *)base + (uint64_t)token * n;
+        memcpy(m->x, src, n * sizeof(float));
+    } else if (te->type == RV_TENSOR_F16 || te->type == RV_TENSOR_BF16) {
+        const uint16_t *src = (const uint16_t *)base + (uint64_t)token * n;
+        for (uint64_t i = 0; i < n; i++)
+            m->x[i] = (te->type == RV_TENSOR_BF16) ? rv_bf16_to_f32(src[i])
+                                                   : rv_f16_to_f32(src[i]);
+    } else {
+        /* Quantized embeddings: walk block-by-block straight into x.
+         * The row can be much larger than one block, so never dequant
+         * more than a single block into scratch. */
+        uint64_t bs, bb;
+        rv_quant_shape(te->type, &bs, &bb);
+        const uint64_t start = (uint64_t)token * n;
+        const char *p = (const char *)base + (start / bs) * bb;
+        uint64_t done = 0, off = start % bs;
+        float tmp[256];   /* largest supported block is 256 elements */
+        while (done < n) {
+            uint64_t take = bs - off;
+            if (take > n - done)
+                take = n - done;
+            rv_dequant_row(te->type, p, tmp, bs);
+            memcpy(m->x + done, tmp + off, take * sizeof(float));
+            done += take;
+            off = 0;
+            p += bb;
         }
-        dbg_stats("embd", m->x, m->hp.hidden);
     }
+    dbg_stats("embd", m->x, m->hp.hidden);
+}
+
+const float *rv_model_forward(rv_model *m, int32_t token, uint64_t pos) {
+    embed_token(m, token);
     return rv_model_forward_rest(m, pos);
 }
 
@@ -520,6 +612,8 @@ const float *rv_model_forward_embd(rv_model *m, const float *embd, uint64_t pos)
 }
 
 static const float *rv_model_forward_rest(rv_model *m, uint64_t pos) {
+    if (m->arch == RV_ARCH_QWEN35)
+        return qwen35_forward_rest(m, pos, 1);
     const rv_hparams *hp = &m->hp;
     const uint32_t hd = hp->head_dim;
     const uint32_t nq = hp->n_heads, nkv = hp->n_kv_heads;
@@ -613,15 +707,236 @@ static const float *rv_model_forward_rest(rv_model *m, uint64_t pos) {
     /* out_w: (vocab, hidden) row-major -> matvec rows=vocab, cols=hidden.
      * Tied case: out_w == tok_embd, whose GGUF layout is ne=(hidden, vocab)
      * = rows of `hidden` elements per vocab entry - the SAME linear layout
-     * as an untied output head, so the identical matvec path applies. */
-    {
-        const void *data = rv_stream_tensor_data(m->stream, ow);
-        rv_matvec_quant(ow->type, data, hp->vocab, hp->hidden, m->xb, m->logits,
-                        m->pool ? rv_pool_nthreads(m->pool) : 1);
-    }
+     * as an untied output head, so the identical matvec path applies.
+     * Route it through proj_matvec so the device can take the (large) head
+     * too; on a 4B model the CPU head alone costs most of a token. */
+    proj_matvec(m, ow, NULL, m->xb, m->logits);
     return m->logits;
 }
 
+
+/* --- qwen35 hybrid forward --------------------------------------------- *
+ *
+ * Qwen3.5 alternates two block types:
+ *   full attention: qwen3-style GQA with per-head Q/K RMSNorm, a sigmoid
+ *     output gate, and IMROPE (text reduces to NeoX over the first
+ *     `n_rot` channels of each head);
+ *   linear attention: gated delta net (GatedDeltaNet).  q|k|v are fused
+ *     into one projection, passed through a causal depthwise conv+SiLU,
+ *     L2-normalised per key head, and fed to a per-value-head 128x128
+ *     recurrent state with a softplus/log-sigmoid decay gate.  The output
+ *     is RMS-gated by a separate z projection before ssm_out.
+ *
+ * There is no separate pre-FFN norm: post_attention_norm is applied to the
+ * residual after attention and feeds the FFN. */
+
+static void silu_inplace(float *v, uint64_t n) {
+    for (uint64_t i = 0; i < n; i++) {
+        float x = v[i];
+        v[i] = x * (1.0f / (1.0f + expf(-x)));
+    }
+}
+
+/* L2-normalise every head of a [n_heads][dim] vector: x/sqrt(sum x^2+eps). */
+static void l2_norm_heads(float *v, uint32_t n_heads, uint32_t dim, float eps) {
+    for (uint32_t h = 0; h < n_heads; h++) {
+        float *x = v + (uint64_t)h * dim;
+        float ss = 0;
+        for (uint32_t i = 0; i < dim; i++)
+            ss += x[i] * x[i];
+        float inv = 1.0f / sqrtf(ss + eps);
+        for (uint32_t i = 0; i < dim; i++)
+            x[i] *= inv;
+    }
+}
+
+static const float *qwen35_forward_rest(rv_model *m, uint64_t pos, int emit_logits) {
+    const rv_hparams *hp = &m->hp;
+    const uint32_t H = hp->hidden;
+    const uint32_t hd = hp->head_dim;
+    const uint32_t nq = hp->n_heads, nkv = hp->n_kv_heads;
+    const uint32_t hk = hp->ssm_d_state;
+    const uint32_t nk = hp->ssm_n_group;
+    const uint32_t nv = hp->ssm_dt_rank;
+    const uint32_t key_dim = hk * nk;
+    const uint32_t val_dim = hp->ssm_d_inner;
+    const uint32_t conv_dim = key_dim * 2 + val_dim;
+    const uint32_t K = hp->ssm_d_conv;
+    if (kv_reserve(m, pos, pos) != 0)
+        return NULL;
+    const uint64_t pslot = pos - m->kv_start;
+
+    for (uint32_t l = 0; l < hp->n_layers; l++) {
+        const rv_layer_tensors *lt = layer_resident(m, l);
+        vk_prefetch_layer(m, lt);
+        rms_norm(m->x, rv_stream_tensor_data(m->stream, lt->attn_norm),
+                 m->xb, H, hp->rms_eps);
+
+        if (lt->is_linear) {
+            const int32_t slot = lt->linear_slot;
+            proj_matvec(m, lt->attn_qkv, NULL, m->xb, m->lin_qkv);
+            proj_matvec(m, lt->attn_gate, NULL, m->xb, m->lin_z);
+            proj_matvec(m, lt->ssm_alpha, NULL, m->xb, m->lin_alpha);
+            proj_matvec(m, lt->ssm_beta, NULL, m->xb, m->lin_beta);
+
+            /* causal depthwise conv over [q|k|v] + SiLU */
+            const float *cw = rv_stream_tensor_data(m->stream, lt->ssm_conv1d);
+            float *hist = m->ssm_conv + (uint64_t)slot * m->ssm_conv_stride;
+            for (uint32_t c = 0; c < conv_dim; c++) {
+                float s = m->lin_qkv[c] * cw[(uint64_t)c * K + (K - 1)];
+                for (uint32_t i = 0; i + 1 < K; i++)
+                    s += hist[(uint64_t)i * conv_dim + c] * cw[(uint64_t)c * K + i];
+                m->lin_conv[c] = s;
+            }
+            silu_inplace(m->lin_conv, conv_dim);
+            /* shift history left, append the current pre-conv vector */
+            for (uint32_t i = 0; i + 2 < K; i++)
+                memcpy(hist + (uint64_t)i * conv_dim,
+                       hist + (uint64_t)(i + 1) * conv_dim,
+                       conv_dim * sizeof(float));
+            memcpy(hist + (uint64_t)(K - 2) * conv_dim, m->lin_qkv,
+                   conv_dim * sizeof(float));
+
+            float *q = m->lin_conv;
+            float *k = m->lin_conv + key_dim;
+            float *v = m->lin_conv + 2 * key_dim;
+            l2_norm_heads(q, nk, hk, hp->rms_eps);
+            l2_norm_heads(k, nk, hk, hp->rms_eps);
+
+            const float *dt = rv_stream_tensor_data(m->stream, lt->ssm_dt);
+            const float *am = rv_stream_tensor_data(m->stream, lt->ssm_a);
+            const float *sn = rv_stream_tensor_data(m->stream, lt->ssm_norm);
+            float *state = m->ssm_state + (uint64_t)slot * m->ssm_state_stride;
+            const float scale = 1.0f / sqrtf((float)hk);
+
+            for (uint32_t h = 0; h < nv; h++) {
+                const uint32_t kh = h % nk;
+                const float *qh = q + (uint64_t)kh * hk;
+                const float *khv = k + (uint64_t)kh * hk;
+                const float *vh = v + (uint64_t)h * hk;
+                float *S = state + (uint64_t)h * hk * hk;
+                float a = m->lin_alpha[h] + dt[h];
+                a = a > 20.0f ? a : log1pf(expf(a));      /* softplus */
+                const float decay = expf(a * am[h]);
+                const float beta = 1.0f / (1.0f + expf(-m->lin_beta[h]));
+                for (uint64_t j = 0; j < (uint64_t)hk * hk; j++)
+                    S[j] *= decay;
+                for (uint32_t j = 0; j < hk; j++) {
+                    float *Sj = S + (uint64_t)j * hk;
+                    float kv = 0;
+                    for (uint32_t i = 0; i < hk; i++)
+                        kv += Sj[i] * khv[i];
+                    m->lin_delta[j] = (vh[j] - kv) * beta;
+                }
+                for (uint32_t j = 0; j < hk; j++) {
+                    float *Sj = S + (uint64_t)j * hk;
+                    const float d = m->lin_delta[j];
+                    for (uint32_t i = 0; i < hk; i++)
+                        Sj[i] += khv[i] * d;
+                }
+                float *oh = m->lin_out + (uint64_t)h * hk;
+                for (uint32_t j = 0; j < hk; j++) {
+                    const float *Sj = S + (uint64_t)j * hk;
+                    float o = 0;
+                    for (uint32_t i = 0; i < hk; i++)
+                        o += Sj[i] * qh[i];
+                    oh[j] = o * scale;
+                }
+                rms_norm(oh, sn, oh, hk, hp->rms_eps);
+                const float *zh = m->lin_z + (uint64_t)h * hk;
+                for (uint32_t d = 0; d < hk; d++) {
+                    float zz = zh[d];
+                    oh[d] *= zz * (1.0f / (1.0f + expf(-zz)));
+                }
+            }
+            proj_matvec(m, lt->ssm_out, NULL, m->lin_out, m->xb);
+            for (uint32_t i = 0; i < H; i++)
+                m->x[i] += m->xb[i];
+        } else {
+            const int32_t slot = m->kv_layer_index[l];
+            /* q projection is interleaved [q_head | gate_head] per head */
+            proj_matvec(m, lt->attn_q, NULL, m->xb, m->qgate);
+            proj_matvec(m, lt->attn_k, NULL, m->xb, m->k);
+            proj_matvec(m, lt->attn_v, NULL, m->xb, m->v);
+            for (uint32_t h = 0; h < nq; h++) {
+                memcpy(m->q + (uint64_t)h * hd,
+                       m->qgate + (uint64_t)h * 2 * hd, hd * sizeof(float));
+                memcpy(m->attn_gate + (uint64_t)h * hd,
+                       m->qgate + (uint64_t)h * 2 * hd + hd, hd * sizeof(float));
+            }
+            qk_norm_heads(m, m->q, nq, lt->attn_q_norm);
+            qk_norm_heads(m, m->k, nkv, lt->attn_k_norm);
+            for (uint32_t h = 0; h < nq; h++)
+                rope_neox(m->q + (uint64_t)h * hd, hp->n_rot, pos,
+                          hp->rope_base, NULL);
+            for (uint32_t h = 0; h < nkv; h++)
+                rope_neox(m->k + (uint64_t)h * hd, hp->n_rot, pos,
+                          hp->rope_base, NULL);
+            float *kb = m->kv_k + (uint64_t)slot * m->kv_layer_stride_k +
+                        pslot * nkv * hd;
+            float *vb = m->kv_v + (uint64_t)slot * m->kv_layer_stride_v +
+                        pslot * nkv * hd;
+            memcpy(kb, m->k, nkv * hd * sizeof(float));
+            memcpy(vb, m->v, nkv * hd * sizeof(float));
+
+            const uint64_t n_att = pslot + 1;
+            for (uint32_t h = 0; h < nq; h++) {
+                const uint32_t kvh = h / (nq / nkv);
+                const float *qh = m->q + (uint64_t)h * hd;
+                float *att = m->att + (uint64_t)h * hp->max_ctx;
+                for (uint64_t t = 0; t < n_att; t++) {
+                    const float *kk = m->kv_k +
+                        (uint64_t)slot * m->kv_layer_stride_k +
+                        t * nkv * hd + (uint64_t)kvh * hd;
+                    float s = 0;
+                    for (uint32_t d = 0; d < hd; d++)
+                        s += qh[d] * kk[d];
+                    att[t] = s / sqrtf((float)hd);
+                }
+                softmax(att, n_att);
+                float *o = m->q + (uint64_t)h * hd;
+                for (uint32_t d = 0; d < hd; d++)
+                    o[d] = 0;
+                for (uint64_t t = 0; t < n_att; t++) {
+                    const float *vv = m->kv_v +
+                        (uint64_t)slot * m->kv_layer_stride_v +
+                        t * nkv * hd + (uint64_t)kvh * hd;
+                    const float w = att[t];
+                    for (uint32_t d = 0; d < hd; d++)
+                        o[d] += w * vv[d];
+                }
+            }
+            for (uint32_t i = 0; i < nq * hd; i++) {
+                const float g = m->attn_gate[i];
+                m->q[i] *= 1.0f / (1.0f + expf(-g));
+            }
+            proj_matvec(m, lt->attn_o, NULL, m->q, m->xb);
+            for (uint32_t i = 0; i < H; i++)
+                m->x[i] += m->xb[i];
+        }
+
+        /* post-attention norm is the FFN input norm (no separate ffn_norm) */
+        rms_norm(m->x, rv_stream_tensor_data(m->stream, lt->ffn_norm),
+                 m->xb, H, hp->rms_eps);
+        proj_matvec(m, lt->ffn_gate, NULL, m->xb, m->ffn_gate);
+        proj_matvec(m, lt->ffn_up, NULL, m->xb, m->ffn_up);
+        for (uint32_t i = 0; i < hp->ffn; i++) {
+            float g = m->ffn_gate[i];
+            g = g * (1.0f / (1.0f + expf(-g)));
+            m->ffn_up[i] = g * m->ffn_up[i];
+        }
+        proj_matvec(m, lt->ffn_down, NULL, m->ffn_up, m->xb);
+        for (uint32_t i = 0; i < H; i++)
+            m->x[i] += m->xb[i];
+    }
+
+    if (!emit_logits)
+        return m->x;
+    rms_norm(m->x, rv_stream_tensor_data(m->stream, m->out_norm),
+             m->xb, H, hp->rms_eps);
+    proj_matvec(m, m->out_w, NULL, m->xb, m->logits);
+    return m->logits;
+}
 
 /* --- batched forward (prompt ingest) ----------------------------------- */
 
@@ -671,6 +986,17 @@ const float *rv_model_forward_batch(rv_model *m, const int32_t *tokens,
         RV_ERROR("batch of %llu tokens exceeds context window %u",
                  (unsigned long long)T, hp->max_ctx);
         return NULL;
+    }
+    /* qwen35's recurrent linear-attention layers are inherently sequential
+     * over tokens, so ingest one token at a time (only the last token pays
+     * for the LM head). */
+    if (m->arch == RV_ARCH_QWEN35) {
+        for (uint64_t t = 0; t < T; t++) {
+            embed_token(m, tokens[t]);
+            if (!qwen35_forward_rest(m, pos0 + t, t + 1 == T))
+                return NULL;
+        }
+        return m->logits;
     }
     if (kv_reserve(m, pos0, pos0 + T - 1) != 0)
         return NULL;
@@ -827,14 +1153,8 @@ const float *rv_model_forward_batch(rv_model *m, const int32_t *tokens,
     /* final norm for last token + logits */
     rms_norm(m->bat_x + (T - 1) * H, rv_stream_tensor_data(m->stream, m->out_norm),
              m->xb, H, hp->rms_eps);
-    const rv_tensor_info *ow = m->out_w;
-    /* tied case (out_w == tok_embd): same linear layout as untied head
-     * (see rv_model_forward), standard matvec applies */
-    {
-        const void *data = rv_stream_tensor_data(m->stream, ow);
-        rv_matvec_quant(ow->type, data, hp->vocab, hp->hidden, m->xb, m->logits,
-                        m->pool ? rv_pool_nthreads(m->pool) : 1);
-    }
+    /* tied case (out_w == tok_embd): same linear layout as an untied head */
+    proj_matvec(m, m->out_w, NULL, m->xb, m->logits);
     return m->logits;
 }
 
@@ -1034,12 +1354,65 @@ int rv_model_load(rv_model **out, const rv_model_cfg *cfg) {
     m->ffn_up = rv_aligned_alloc(64, hp->ffn * sizeof(float));
     m->logits = rv_aligned_alloc(64, (uint64_t)hp->vocab * sizeof(float));
 
+    /* Map layers onto KV-cache slots and (for qwen35) SSM state slots.
+     * The hybrid model has full attention only every Nth layer, so giving
+     * every layer a KV cache would waste gigabytes of RAM. */
+    m->kv_layer_index = rv_malloc(hp->n_layers * sizeof(int32_t));
+    m->lin_layer_index = rv_malloc(hp->n_layers * sizeof(int32_t));
+    m->kv_layers = 0;
+    m->n_linear = 0;
+    for (uint32_t l = 0; l < hp->n_layers; l++) {
+        if (m->arch == RV_ARCH_QWEN35 && m->layers[l].is_linear) {
+            m->kv_layer_index[l] = -1;
+            m->lin_layer_index[l] = (int32_t)m->n_linear;
+            m->layers[l].linear_slot = (int32_t)m->n_linear;
+            m->n_linear++;
+        } else {
+            m->kv_layer_index[l] = (int32_t)m->kv_layers;
+            m->lin_layer_index[l] = -1;
+            m->kv_layers++;
+        }
+    }
+
     m->kv_layer_stride_k = (uint64_t)hp->n_kv_heads * hp->head_dim * hp->max_ctx;
     m->kv_layer_stride_v = m->kv_layer_stride_k;
-    m->kv_k = rv_aligned_alloc(64, (uint64_t)hp->n_layers * m->kv_layer_stride_k * sizeof(float));
-    m->kv_v = rv_aligned_alloc(64, (uint64_t)hp->n_layers * m->kv_layer_stride_v * sizeof(float));
+    m->kv_k = rv_aligned_alloc(64, (uint64_t)m->kv_layers * m->kv_layer_stride_k * sizeof(float));
+    m->kv_v = rv_aligned_alloc(64, (uint64_t)m->kv_layers * m->kv_layer_stride_v * sizeof(float));
     m->kv_pos = 0;
     m->kv_start = 0;
+
+    /* qwen35 per-layer recurrent state + scratch */
+    m->ssm_state = m->ssm_conv = NULL;
+    m->qgate = m->attn_gate = NULL;
+    m->lin_qkv = m->lin_z = m->lin_conv = m->lin_out = NULL;
+    m->lin_alpha = m->lin_beta = m->lin_delta = NULL;
+    if (m->arch == RV_ARCH_QWEN35) {
+        const uint32_t hk = hp->ssm_d_state;
+        const uint32_t nv = hp->ssm_dt_rank;
+        const uint32_t key_dim = hk * hp->ssm_n_group;
+        const uint32_t conv_dim = key_dim * 2 + hp->ssm_d_inner;
+        m->ssm_state_stride = (uint64_t)nv * hk * hk;
+        m->ssm_conv_stride = (uint64_t)(hp->ssm_d_conv - 1) * conv_dim;
+        m->ssm_state = rv_calloc(m->n_linear ? m->n_linear : 1,
+                                 m->ssm_state_stride * sizeof(float));
+        m->ssm_conv = rv_calloc(m->n_linear ? m->n_linear : 1,
+                                m->ssm_conv_stride * sizeof(float));
+        m->qgate = rv_aligned_alloc(64, (uint64_t)2 * hp->n_heads * hp->head_dim * sizeof(float));
+        m->attn_gate = rv_aligned_alloc(64, (uint64_t)hp->n_heads * hp->head_dim * sizeof(float));
+        m->lin_qkv = rv_aligned_alloc(64, (uint64_t)conv_dim * sizeof(float));
+        m->lin_z = rv_aligned_alloc(64, (uint64_t)hp->ssm_d_inner * sizeof(float));
+        m->lin_alpha = rv_aligned_alloc(64, (uint64_t)nv * sizeof(float));
+        m->lin_beta = rv_aligned_alloc(64, (uint64_t)nv * sizeof(float));
+        m->lin_conv = rv_aligned_alloc(64, (uint64_t)conv_dim * sizeof(float));
+        m->lin_out = rv_aligned_alloc(64, (uint64_t)hp->ssm_d_inner * sizeof(float));
+        m->lin_delta = rv_aligned_alloc(64, (uint64_t)hk * sizeof(float));
+        RV_INFO("qwen35 state: %u linear layers, %.1f MiB recurrence, "
+                "%.1f MiB conv history, %u KV layers",
+                m->n_linear,
+                (double)m->n_linear * (double)m->ssm_state_stride * sizeof(float) / (1 << 20),
+                (double)m->n_linear * (double)m->ssm_conv_stride * sizeof(float) / (1 << 20),
+                m->kv_layers);
+    }
 
     m->resident_layers = cfg->resident_layers ? cfg->resident_layers : 1;
     if (m->resident_layers > hp->n_layers)
@@ -1132,6 +1505,19 @@ void rv_model_free(rv_model *m) {
     rv_aligned_free(m->rope_freqs);
     rv_aligned_free(m->kv_k);
     rv_aligned_free(m->kv_v);
+    free(m->kv_layer_index);
+    free(m->lin_layer_index);
+    free(m->ssm_state);
+    free(m->ssm_conv);
+    rv_aligned_free(m->qgate);
+    rv_aligned_free(m->attn_gate);
+    rv_aligned_free(m->lin_qkv);
+    rv_aligned_free(m->lin_z);
+    rv_aligned_free(m->lin_alpha);
+    rv_aligned_free(m->lin_beta);
+    rv_aligned_free(m->lin_conv);
+    rv_aligned_free(m->lin_out);
+    rv_aligned_free(m->lin_delta);
     rv_aligned_free(m->bat_x);
     rv_aligned_free(m->bat_xb);
     rv_aligned_free(m->bat_q);

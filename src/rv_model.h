@@ -28,6 +28,7 @@ typedef enum {
     RV_ARCH_LLAMA,     /* Llama 2/3.x: interleaved rope */
     RV_ARCH_MISTRAL,   /* Mistral/Mixtral dense blocks: llama layout */
     RV_ARCH_YI,        /* Yi: llama layout */
+    RV_ARCH_QWEN35,    /* Qwen3.5: hybrid gated-delta-net + full attention */
 } rv_arch;
 
 typedef struct {
@@ -42,6 +43,15 @@ typedef struct {
     float    rms_eps;
     uint32_t ctx_train;       /* training context */
     uint32_t max_ctx;         /* runtime cap */
+
+    /* --- qwen35 hybrid (gated delta net) --------------------------------- */
+    uint32_t ssm_d_conv;      /* causal conv kernel size (e.g. 4) */
+    uint32_t ssm_d_inner;     /* value width of the linear-attention block */
+    uint32_t ssm_d_state;     /* per-head key/value dim (state matrix is square) */
+    uint32_t ssm_dt_rank;     /* number of value heads (state matrices per layer) */
+    uint32_t ssm_n_group;     /* number of key/query heads */
+    uint32_t full_attn_interval; /* every Nth layer is full attention */
+    uint32_t n_rot;           /* rope.dimension_count (rotated dims per head) */
 } rv_hparams;
 
 /* per-layer tensor table (offsets into stream) */
@@ -51,6 +61,19 @@ typedef struct {
     const rv_tensor_info *attn_q_bias, *attn_k_bias, *attn_v_bias;
     const rv_tensor_info *attn_q_norm, *attn_k_norm;  /* qwen3 per-head norm */
     const rv_tensor_info *ffn_gate, *ffn_up, *ffn_down;
+
+    /* qwen35 linear-attention (gated delta net) tensors */
+    int is_linear;                       /* 1: delta-net layer, 0: full attention */
+    const rv_tensor_info *attn_qkv;      /* fused q|k|v projection */
+    const rv_tensor_info *attn_gate;     /* z gate for the value path */
+    const rv_tensor_info *ssm_conv1d;
+    const rv_tensor_info *ssm_dt;
+    const rv_tensor_info *ssm_alpha;
+    const rv_tensor_info *ssm_beta;
+    const rv_tensor_info *ssm_a;
+    const rv_tensor_info *ssm_norm;
+    const rv_tensor_info *ssm_out;
+    int32_t linear_slot;                 /* index into the SSM state arrays */
 } rv_layer_tensors;
 
 typedef struct rv_model rv_model;

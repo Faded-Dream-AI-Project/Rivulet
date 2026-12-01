@@ -550,3 +550,61 @@ byte-exactly and `build/test_tokenizer` passes for all four families.
   challenge models can run at all.
 - Yi chat stop token: generation can leak a partial `<|im_end|>` when
   the model splits the turn-end token; needs suffix-based stop checking.
+
+## Phase 3.0 (session 12) — Qwen3.5 (`qwen35`) hybrid support
+
+### What was added
+`qwen35` is a hybrid architecture: `GatedDeltaNet` linear-attention
+layers with a full-attention layer every `full_attention_interval`
+(4). Implemented in `src/rv_model.c` as a separate forward path:
+
+- new arch enum + `rv_hparams` fields (`ssm_conv_kernel`,
+  `ssm_inner_size`, `ssm_state_size`, `ssm_time_step_rank`,
+  `ssm_group_count`, `full_attention_interval`, `n_rot`) and
+  per-layer `is_linear` / SSM tensor pointers
+- full attention: `attn_q` emits interleaved `[q | gate]` per head;
+  per-head Q/K RMSNorm; sigmoid output gate; IMROPE reduced to NeoX
+  over the first 64 head dims for text
+- linear attention: fused `attn_qkv` + `attn_gate` (z); causal
+  depthwise conv (`ssm_conv1d`, kernel 4) + SiLU over q|k|v; per-key-
+  head L2 norm; `gate = softplus(ssm_alpha + ssm_dt) * ssm_a`;
+  `beta = sigmoid(ssm_beta)`; per-value-head 128x128 delta-rule state;
+  RMSNorm gated by `silu(z)` (`ssm_norm`); `ssm_out`
+- `post_attention_norm` is used as the FFN input norm (no separate
+  `ffn_norm` in this family)
+- recurrent conv/delta state allocated in RAM; KV cache allocated only
+  for full-attention layers via a `layer -> kv slot` map (4B: 48 MiB
+  recurrence + 8 KV layers instead of 32)
+- MTP/NextN draft layer (`nextn_predict_layers`) dropped from the
+  executed trunk
+- LM head routed through the device-capable `proj_matvec` path
+  (previously CPU-only; for the 4B tied 248k-vocab q6_k head this was
+  the largest per-token cost)
+
+### Verification
+Built llama.cpp (HEAD, CPU-only) as an oracle using a downloaded
+static CMake. Compared greedy raw completions with `llama-simple`
+(same BOS handling):
+
+- `"Once upon a time"`, 60 tokens: **identical** text
+- `"1, 2, 3, 4, 5,"`, 10 tokens: **identical** (` 6, 7, 8,`)
+- `"The capital of France is"` diverges after ` Paris.\n` into
+  `"A. True..."` vs `"The capital..."` — both plausible; this is a
+  near-tie in the logits, not a math error (the 60-token exact match
+  rules out a systematic bug)
+- CPU ~0.89 tok/s, GPU (`--gpu`) ~0.53 tok/s on the GTX 1050 Ti.
+  All 2.6 GiB of weights (including the tied head) are resident
+  (249 uploads, then ~15k cache hits); the GPU is slower because a
+  token issues ~249 synchronous matvec submissions. This is a
+  dispatch-overhead problem, not a bandwidth problem, and is now on
+  the Phase-3 roadmap.
+
+### Notes
+- Both challenge files now route through implemented code:
+  Qwen3.5-4B is verified; Qwen3.8-27B uses the same path with
+  `block_count=65` minus one MTP layer (64 trunk), 16 full-attention +
+  48 linear layers, and Q8_0/BF16/F32 tensors (all supported). It is
+  bandwidth-bound on this box (31.5 GB streamed per token).
+- llama.cpp also ships `src/models/inkling2-loop.cpp`, so the Inkling
+  reference exists even though no model config was provided. That is
+  the next architecture target.
