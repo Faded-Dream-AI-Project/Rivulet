@@ -82,11 +82,18 @@ file to avoid re-implementing something that already exists.
 
 ## Tokenizer (`src/rv_tokenizer.c/.h`)
 
-- GPT-2 byte-level BPE with hand-rolled pretokenizers selected from
-  `tokenizer.ggml.pre`:
+Two families, selected from `tokenizer.ggml.model`:
+
+- **GPT-2 byte-level BPE** (`model="gpt2"`: qwen, llama-3.x, gpt-2):
+  hand-rolled pretokenizers selected from `tokenizer.ggml.pre`:
   - `qwen2` (default / qwen family)
   - `llama-bpe` / llama 3 (`\p{N}{1,3}` digit grouping)
   - `gpt-2` (single-digit grouping)
+- **SentencePiece** (`model="llama"`/`"spm"`: Mistral, Yi, Llama-2):
+  score-based BPE (the GGUF carries `tokenizer.ggml.scores`, not
+  merges). Normalises spaces to U+2581 with a dummy prefix, merges the
+  highest-scoring adjacent pair via a max-heap, and falls back to
+  `<0xXX>` byte tokens. Decode maps U+2581 back to spaces.
 - Unicode category tables in `src/rv_unicode_data.h`
 - Merge ranks with a hash map; special-token pre-scan with longest
   match (`rv_tokenizer_encode_ex`, token types 2/3/4)
@@ -97,7 +104,9 @@ file to avoid re-implementing something that already exists.
   `tokenizer.ggml.add_bos_token` is true
 - **Verified**: 83/83 token IDs vs llama.cpp on a torture set;
   Llama-3.2 BPE prompt ids match `llama-tokenize` byte-for-byte;
-  roundtrip is byte-exact
+  roundtrip is byte-exact. SentencePiece roundtrip (Mistral-7B,
+  Yi-1.5-6B) is byte-exact modulo the dummy-prefix leading space;
+  both models now produce correctly spaced text.
 
 ## Chat templates (`src/rv_chat.c/.h`)
 

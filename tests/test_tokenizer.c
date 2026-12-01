@@ -28,9 +28,13 @@ int main(int argc, char **argv) {
     for (uint64_t i = 0; i < n; i++) printf(" %d", ids[i]);
     printf("\n");
 
-    /* roundtrip check */
+    /* roundtrip check.  SentencePiece encoding adds a dummy word-prefix,
+     * so decoding the full sequence yields one extra leading space. */
     char *rt = rv_tokenizer_decode(t, ids, n);
-    if (strcmp(rt, text) != 0) {
+    const char *cmp = rt;
+    if (rv_tokenizer_is_spm(t) && rt[0] == ' ' && text[0] != ' ')
+        cmp = rt + 1;
+    if (strcmp(cmp, text) != 0) {
         printf("FAIL: roundtrip mismatch\n");
         printf("  orig: [%.80s...]\n  rtrn: [%.80s...]\n", text, rt);
         failures++;

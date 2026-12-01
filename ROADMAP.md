@@ -30,8 +30,15 @@ tokenizer (83/83 vs llama.cpp), batch ingest, streaming/LRU, sampling.
 - [x] 2.9 GPU weight budget is a hard cap (evict/reuse instead of
       over-allocating) + per-layer batched prefetch; a 6 GiB f16 3B
       model streams on a 4 GiB GTX 1050 Ti with no allocation spam
-- [ ] Q2_K model-level generation re-verification (CPU dequant and
-      device shader tests pass; no local q2_k model to re-run)
+- [x] Q2_K model-level generation verified (Qwen2.5-7B Q2_K coherent;
+      the old garbage was the fixed embedding overflow)
+- [x] SentencePiece tokenizer support (`model="llama"`: score-based
+      BPE, U+2581 normalisation, `<0xXX>` byte fallback); Mistral and
+      Yi now produce correctly spaced text
+- [ ] qwen35 (hybrid SSM + attention) architecture — Qwen3.5-4B and
+      Qwen3.8-27B challenge models
+- [ ] inkling2_loop (MoE + looped blocks + relative attn + SITU)
+      architecture — Inkling-2-Mini-26B challenge model
 - [ ] real-GPU benchmark (GTX 1050 Ti smoke test done; broader
       cross-GPU/driver benchmark still pending)
 

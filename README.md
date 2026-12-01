@@ -147,8 +147,9 @@ to change it.
 - **Architectures**: qwen2 / qwen2.5, qwen3, llama 2/3.x, mistral, yi.
   These families share the same dense tensor layout. Unknown
   architectures are rejected loudly rather than producing garbage.
-  Qwen2 and Llama are verified end-to-end; qwen3/mistral/yi use the same
-  forward path but were not run end-to-end here (no local model).
+  Qwen2.5, Llama 3.x, Mistral and Yi are verified end-to-end; qwen3
+  uses the same forward path but was not run end-to-end here (no local
+  model).
 - **Quantization**: F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1,
   Q2_K, Q3_K, Q4_K, Q5_K, Q6_K.
 - **Chat templates**: raw, ChatML, Llama-3, Mistral, Gemma, Phi-3,
@@ -159,9 +160,9 @@ to change it.
 
 ## Limitations
 
-- Q2_K model-level generation is still unverified end-to-end (the CPU
-  dequant and Vulkan shader tests pass, but no local q2_k model remains
-  to re-run the full model test).
+- Q2_K model-level generation is verified (Qwen2.5-7B Q2_K produces
+  coherent text on CPU); the earlier garbage was the embedding-overflow
+  bug fixed in Phase 2.8.
 - K-quant CPU matvec is dequant-then-F32-dot (correct, slower than the
   int8 fast paths); direct K-quant SIMD kernels are future work.
 - Chat templates are built-in C builders, not a jinja interpreter.

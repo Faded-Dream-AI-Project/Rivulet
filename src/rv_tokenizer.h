@@ -51,6 +51,9 @@ int32_t rv_tokenizer_find_token(const rv_tokenizer *t, const char *text);
 /* tokenizer.ggml.pre ("qwen2", "llama-bpe", "gpt-2", ...) */
 const char *rv_tokenizer_pre(const rv_tokenizer *t);
 
+/* true for SentencePiece models (tokenizer.ggml.model "llama"/"spm") */
+bool rv_tokenizer_is_spm(const rv_tokenizer *t);
+
 /* tokenizer.ggml.add_bos_token (false when absent) */
 bool rv_tokenizer_add_bos(const rv_tokenizer *t);
 

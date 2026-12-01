@@ -505,3 +505,48 @@ to the old per-matvec streaming.
   whole layer stack is re-streamed every token. Pinning a resident
   prefix of layers (or using a quantized model) would cut per-token
   transfer substantially.
+
+## Phase 2.8 (session 11) — SentencePiece tokenizer + model audit
+
+### Models on disk (from `AI test/`)
+Supported and validated this session:
+- Qwen2.5-0.5B/1.5B (qwen2), Qwen2.5-7B Q2_K (qwen2), Llama-3.2-3B
+  Q4_K_M / Q3_K_L (llama), Mistral-7B-Instruct-v0.3 Q2_K, Yi-1.5-6B
+  Q3_K_M.
+Unsupported (new architectures, rejected loudly):
+- `Qwen3.5-4B-Q4_K_M` and `Qwen3.8-27B-UD-Q8_K_XL` -> arch `qwen35`
+  (hybrid SSM/Mamba + full attention every 4th layer, 65 layers,
+  head_dim 256, MTP head).
+- `Inkling-2-Mini-26B-...-Q8_0` -> arch `inkling2_loop` (128-expert
+  MoE, 24 layers, looped blocks 6..18 x3, sliding-window relative
+  attention, SITU activation, shortconv, QK clip, logit softcap).
+
+### Q2_K closed
+Qwen2.5-7B Q2_K now generates coherently on CPU:
+`" Paris, and the capital of Italy is Rome. Which of the following
+statements is true?\nA:"`. The earlier garbage was the Phase 2.8
+embedding-overflow bug, not the Q2_K dequant.
+
+### SentencePiece tokenizer added (`src/rv_tokenizer.c`)
+Mistral and Yi GGUFs use `tokenizer.ggml.model="llama"` with
+`tokenizer.ggml.scores` and no merges. The old code ran them through
+the GPT-2 byte map with an empty merge table, so prompts became
+per-character tokens and decode printed raw `▁` with glued words.
+Added:
+- score-based SPM BPE (dummy prefix, spaces -> U+2581, max-heap pair
+  merging by token score)
+- `<0xXX>` byte fallback on encode and decode
+- SPM decode maps U+2581 -> space
+- `rv_tokenizer_is_spm()` accessor; tokenizer test tolerates the
+  dummy-prefix leading space
+
+Verified: Mistral Q2_K `" Paris, a city that is known for its
+romantic"`, Yi Q3_K_M `"The capital of France is Paris"`; both chat
+modes answer correctly. GPT-2 models (Qwen/Llama) still round-trip
+byte-exactly and `build/test_tokenizer` passes for all four families.
+
+### Still open
+- qwen35 and inkling2_loop need new forward backends before the
+  challenge models can run at all.
+- Yi chat stop token: generation can leak a partial `<|im_end|>` when
+  the model splits the turn-end token; needs suffix-based stop checking.

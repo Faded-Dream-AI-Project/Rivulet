@@ -19,6 +19,13 @@
 
 /* --- utf8 helpers ------------------------------------------------------ */
 
+static int hexval(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
 static uint32_t utf8_decode(const char **pp) {
     const uint8_t *s = (const uint8_t *)*pp;
     uint8_t c = *s;
@@ -161,6 +168,9 @@ struct rv_tokenizer {
     uint32_t n_vocab;
     int32_t eos_id, bos_id;
     bool add_bos;
+    bool is_spm;           /* tokenizer.ggml.model == "llama"/"spm" */
+    float *scores;         /* SPM token scores (NULL for GPT-2 BPE) */
+    int32_t byte_id[256];  /* "<0xXX>" byte-fallback token id, -1 if absent */
     char pre[32];
     rv_pre_type pre_type;
     txt_entry **txt_tbl;   /* token text -> id */
@@ -513,6 +523,207 @@ static void bpe_apply(const rv_tokenizer *t, int32_t *word, uint64_t *n_word) {
     }
 }
 
+/* --- SentencePiece (SPM) BPE --------------------------------------------- *
+ * SPM GGUFs (tokenizer.ggml.model = "llama") carry per-token *scores*, not
+ * merge ranks.  Encoding is the classic SentencePiece BPE: normalise spaces
+ * to U+2581 and add a dummy prefix, start from one symbol per UTF-8
+ * codepoint, then repeatedly merge the adjacent pair whose merged token has
+ * the highest score.  The old code fed these models through the GPT-2 byte
+ * map with an empty merge table, so prompts became one token per character
+ * and decode printed raw U+2581 ("▁") instead of spaces. */
+
+typedef struct {
+    float score;
+    int32_t l, r;
+    uint32_t lv, rv;
+} spm_cand;
+
+typedef struct {
+    char *s;
+    uint64_t len;
+    uint32_t ver;
+} spm_sym;
+
+static void spm_heap_push(spm_cand *h, uint32_t *n, spm_cand c) {
+    uint32_t i = (*n)++;
+    h[i] = c;
+    while (i) {
+        uint32_t p = (i - 1) / 2;
+        if (!(h[i].score > h[p].score))
+            break;
+        spm_cand tmp = h[i]; h[i] = h[p]; h[p] = tmp;
+        i = p;
+    }
+}
+
+static spm_cand spm_heap_pop(spm_cand *h, uint32_t *n) {
+    spm_cand top = h[0];
+    h[0] = h[--(*n)];
+    uint32_t i = 0;
+    for (;;) {
+        uint32_t l = 2 * i + 1, r = l + 1, m = i;
+        if (l < *n && h[l].score > h[m].score) m = l;
+        if (r < *n && h[r].score > h[m].score) m = r;
+        if (m == i)
+            break;
+        spm_cand tmp = h[i]; h[i] = h[m]; h[m] = tmp;
+        i = m;
+    }
+    return top;
+}
+
+#define SPM_SPACE "\xE2\x96\x81"   /* U+2581 LOWER ONE EIGHTH BLOCK */
+
+static int encode_spm(const rv_tokenizer *t, const char *text, uint64_t n,
+                      int32_t **ids_out, uint64_t *n_out) {
+    if (n > (UINT64_MAX - 8) / 3)
+        return -1;
+    uint64_t ncap = n * 3 + 8;
+    char *norm = rv_malloc(ncap);
+    uint64_t nn = 0;
+    memcpy(norm + nn, SPM_SPACE, 3);      /* dummy prefix */
+    nn += 3;
+    for (uint64_t i = 0; i < n; i++) {
+        if (text[i] == ' ') {
+            memcpy(norm + nn, SPM_SPACE, 3);
+            nn += 3;
+        } else {
+            norm[nn++] = text[i];
+        }
+    }
+    norm[nn] = 0;
+
+    /* one symbol per UTF-8 codepoint */
+    uint32_t nsym = 0, symcap = 64;
+    spm_sym *sym = rv_malloc(symcap * sizeof(*sym));
+    for (uint64_t i = 0; i < nn; ) {
+        const char *q = norm + i, *qp = q;
+        (void)utf8_decode(&qp);
+        uint64_t cl = (uint64_t)(qp - q);
+        if (cl == 0)
+            cl = 1;
+        if (nsym == symcap) {
+            symcap *= 2;
+            sym = rv_realloc(sym, symcap * sizeof(*sym));
+        }
+        sym[nsym].s = rv_malloc(cl + 1);
+        memcpy(sym[nsym].s, norm + i, cl);
+        sym[nsym].s[cl] = 0;
+        sym[nsym].len = cl;
+        sym[nsym].ver = 0;
+        nsym++;
+        i += cl;
+    }
+
+    int32_t *prv = rv_malloc((nsym + 1) * sizeof(int32_t));
+    int32_t *nxt = rv_malloc((nsym + 1) * sizeof(int32_t));
+    uint8_t *alive = rv_malloc(nsym + 1);
+    for (uint32_t i = 0; i < nsym; i++) {
+        prv[i] = i ? (int32_t)i - 1 : -1;
+        nxt[i] = (i + 1 < nsym) ? (int32_t)i + 1 : -1;
+        alive[i] = 1;
+    }
+
+    uint32_t hcap = 4 * nsym + 16, hn = 0;
+    spm_cand *heap = rv_malloc(hcap * sizeof(*heap));
+    char *cat = rv_malloc(nn + 1);
+
+#define SPM_PUSH_CAND(L, R)                                                   \
+    do {                                                                      \
+        int32_t l_ = (L), r_ = (R);                                           \
+        if (l_ >= 0 && r_ >= 0 && alive[l_] && alive[r_] &&                   \
+            nxt[l_] == r_ && hn < hcap) {                                     \
+            uint64_t ncat_ = sym[l_].len + sym[r_].len;                       \
+            memcpy(cat, sym[l_].s, sym[l_].len);                              \
+            memcpy(cat + sym[l_].len, sym[r_].s, sym[r_].len);                \
+            int32_t id_ = txt_lookup(t, cat, ncat_);                          \
+            if (id_ >= 0) {                                                   \
+                spm_cand c_;                                                  \
+                c_.score = t->scores ? t->scores[id_] : (float)ncat_;         \
+                c_.l = l_; c_.r = r_;                                         \
+                c_.lv = sym[l_].ver; c_.rv = sym[r_].ver;                     \
+                spm_heap_push(heap, &hn, c_);                                 \
+            }                                                                 \
+        }                                                                     \
+    } while (0)
+
+    for (uint32_t i = 0; i + 1 < nsym; i++)
+        SPM_PUSH_CAND((int32_t)i, (int32_t)i + 1);
+
+    while (hn) {
+        spm_cand c = spm_heap_pop(heap, &hn);
+        if (c.l < 0 || c.r < 0 || !alive[c.l] || !alive[c.r])
+            continue;
+        if (nxt[c.l] != c.r)
+            continue;
+        if (sym[c.l].ver != c.lv || sym[c.r].ver != c.rv)
+            continue;
+        /* merge right into left */
+        uint64_t nl = sym[c.l].len + sym[c.r].len;
+        char *buf = rv_malloc(nl + 1);
+        memcpy(buf, sym[c.l].s, sym[c.l].len);
+        memcpy(buf + sym[c.l].len, sym[c.r].s, sym[c.r].len);
+        buf[nl] = 0;
+        free(sym[c.l].s);
+        sym[c.l].s = buf;
+        sym[c.l].len = nl;
+        sym[c.l].ver++;
+        free(sym[c.r].s);
+        sym[c.r].s = NULL;
+        alive[c.r] = 0;
+        int32_t nx = nxt[c.r];
+        nxt[c.l] = nx;
+        if (nx >= 0)
+            prv[nx] = c.l;
+        if (prv[c.l] >= 0)
+            SPM_PUSH_CAND(prv[c.l], c.l);
+        if (nx >= 0)
+            SPM_PUSH_CAND(c.l, nx);
+    }
+#undef SPM_PUSH_CAND
+
+    uint64_t ocap = nsym * 4 + 16, on = 0;
+    int32_t *out = rv_malloc(ocap * sizeof(int32_t));
+#define SPM_EMIT(ID)                                                          \
+    do {                                                                      \
+        if (on == ocap) {                                                     \
+            ocap *= 2;                                                        \
+            out = rv_realloc(out, ocap * sizeof(int32_t));                    \
+        }                                                                     \
+        out[on++] = (ID);                                                     \
+    } while (0)
+    for (int32_t i = nsym ? 0 : -1; i >= 0; i = nxt[i]) {
+        if (!alive[i])
+            continue;
+        int32_t id = txt_lookup(t, sym[i].s, sym[i].len);
+        if (id >= 0) {
+            SPM_EMIT(id);
+        } else {
+            /* byte fallback: one <0xXX> token per raw byte */
+            for (uint64_t b = 0; b < sym[i].len; b++) {
+                int32_t bid = t->byte_id[(uint8_t)sym[i].s[b]];
+                if (bid >= 0)
+                    SPM_EMIT(bid);
+            }
+        }
+    }
+#undef SPM_EMIT
+
+    for (uint32_t i = 0; i < nsym; i++)
+        free(sym[i].s);
+    free(sym);
+    free(prv);
+    free(nxt);
+    free(alive);
+    free(heap);
+    free(cat);
+    free(norm);
+
+    *ids_out = out;
+    *n_out = on;
+    return 0;
+}
+
 /* --- public API ------------------------------------------------------------ */
 
 int rv_tokenizer_init(rv_tokenizer **out, const rv_gguf *g) {
@@ -556,6 +767,34 @@ int rv_tokenizer_init(rv_tokenizer **out, const rv_gguf *g) {
     else
         t->pre_type = RV_PRE_QWEN2;
 
+    /* tokenizer.ggml.model: "gpt2" is byte-level BPE (merges), while
+     * "llama"/"spm" is SentencePiece (scores, U+2581 space marker). */
+    const char *tok_model = rv_gguf_get_str(g, "tokenizer.ggml.model", "");
+    t->is_spm = (strcmp(tok_model, "llama") == 0 ||
+                 strcmp(tok_model, "spm") == 0);
+    for (int i = 0; i < 256; i++)
+        t->byte_id[i] = -1;
+    if (t->is_spm) {
+        uint64_t n_scores = 0;
+        const float *scores = rv_gguf_get_f32_array(g, "tokenizer.ggml.scores",
+                                                    &n_scores);
+        if (scores && n_scores) {
+            t->scores = rv_calloc(t->n_vocab, sizeof(float));
+            for (uint32_t i = 0; i < t->n_vocab; i++)
+                t->scores[i] = (i < n_scores) ? scores[i] : -1e30f;
+        }
+        /* byte-fallback tokens: "<0xXX>" (exactly six chars) */
+        for (uint32_t i = 0; i < t->n_vocab; i++) {
+            const char *s = t->tokens[i];
+            if (s[0] == '<' && s[1] == '0' && s[2] == 'x' && s[5] == '>' &&
+                s[6] == 0) {
+                int hi = hexval(s[3]), lo = hexval(s[4]);
+                if (hi >= 0 && lo >= 0)
+                    t->byte_id[hi * 16 + lo] = (int32_t)i;
+            }
+        }
+    }
+
     /* merges: "A B" -> id of concat(A,B), rank = list index */
     const char **merges = NULL;
     uint64_t n_merges = 0;
@@ -596,6 +835,7 @@ void rv_tokenizer_free(rv_tokenizer *t) {
         free(t->tokens[i]);
     free(t->tokens);
     free(t->token_type);
+    free(t->scores);
     for (int i = 0; i < TXT_BUCKETS; i++) {
         txt_entry *e = t->txt_tbl[i];
         while (e) {
@@ -720,6 +960,9 @@ int rv_tokenizer_encode_ex(const rv_tokenizer *t, const char *text,
 
     uint64_t unused = n;
     (void)unused;
+    if (t->is_spm)
+        return encode_spm(t, text, n, ids_out, n_out);
+
     pieces_t ps = {0};
     pretokenize(text, n, t->pre_type, &ps);
 
@@ -849,6 +1092,36 @@ char *rv_tokenizer_decode(const rv_tokenizer *t, const int32_t *ids, uint64_t n)
             continue;
         }
         const char *s = t->tokens[id];
+        if (t->is_spm) {
+            /* byte-fallback token "<0xXX>" -> raw byte */
+            if (s[0] == '<' && s[1] == '0' && s[2] == 'x' && s[5] == '>' &&
+                s[6] == 0) {
+                int hi = hexval(s[3]), lo = hexval(s[4]);
+                if (hi >= 0 && lo >= 0) {
+                    out[olen++] = (char)(hi * 16 + lo);
+                    continue;
+                }
+            }
+            /* control/unused/user-defined tokens: emit raw text */
+            if (t->token_type[id] == 2 || t->token_type[id] == 4) {
+                uint64_t l = strlen(s);
+                memcpy(out + olen, s, l);
+                olen += l;
+                continue;
+            }
+            /* SentencePiece: U+2581 is the space marker */
+            const char *p = s;
+            while (*p) {
+                const char *q = p;
+                uint32_t cp = utf8_decode(&q);
+                if (cp == 0x2581)
+                    out[olen++] = ' ';
+                else
+                    olen += (uint64_t)utf8_encode(cp, out + olen);
+                p = q;
+            }
+            continue;
+        }
         /* control/unused tokens: emit raw text */
         if (t->token_type[id] == 2 || t->token_type[id] == 4) {
             uint64_t l = strlen(s);
@@ -883,4 +1156,5 @@ int32_t rv_tokenizer_find_token(const rv_tokenizer *t, const char *text) {
     return txt_lookup(t, text, strlen(text));
 }
 const char *rv_tokenizer_pre(const rv_tokenizer *t) { return t->pre; }
+bool rv_tokenizer_is_spm(const rv_tokenizer *t) { return t->is_spm; }
 bool rv_tokenizer_add_bos(const rv_tokenizer *t) { return t->add_bos; }
