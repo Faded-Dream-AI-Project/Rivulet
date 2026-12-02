@@ -48,12 +48,27 @@ tokenizer (83/83 vs llama.cpp), batch ingest, streaming/LRU, sampling.
   (llama.cpp has an `inkling2_loop` reference; the 26B MoE is the next
   architecture target)
 - Big-model targets (GLM/DeepSeek/Kimi class)
-- **GPU dispatch overhead**: the GTX 1050 Ti run of Qwen3.5-4B is slower
-  than CPU (0.53 vs 0.89 tok/s) even with every weight resident, because
-  a token issues ~249 synchronous matvec submissions. Batch independent
-  projections (q|k|v, gate|up, alpha|beta) and/or keep work on the
-  device across a whole layer before waiting. The LM head is now routed
-  through the same path (it was the dominant CPU cost).
+- [x] **GPU kernel efficiency** (was the biggest per-token cost). The
+      original one-invocation-per-output-element kernels were
+      bandwidth-starved: a warp's 32 lanes walked 32 different weight
+      rows, so every load pulled its own cache line (~1.2 GB/s on Q5_K
+      and Q6_K, measured). Q4_K / Q5_K / Q6_K now use a warp-per-row-
+      group design: one warp (32 lanes) produces 8 output rows, each
+      lane owning 8 consecutive elements per 256-element block, a single
+      `subgroupAdd` instead of a shared-memory barrier tree, vectorised
+      weight loads, and the block scale decoded once per lane. Two warps
+      per workgroup recover the warp slots 32-thread blocks leave empty
+      (32 blocks/SM caps one-warp blocks at 50% occupancy). Measured
+      on the GTX 1050 Ti: Q4_K 17.1, Q5_K 14.3, Q6_K 24.1 GB/s.
+      Qwen3.5-4B went 0.53 -> 4.7 tok/s, Llama-3.2-3B 0.51 -> 7.9.
+      Also fixed: x/y staging buffers now prefer host-*cached* system
+      memory; reading results out of the uncached BAR window ran at
+      ~25 MB/s and alone cost ~40% of a token.
+- Remaining GPU work: batch the independent per-layer projections
+  (q|k|v, gate|up, alpha|beta) into one submission; keep a whole layer
+  resident on the device instead of one submit+wait per matvec (~0.7 ms
+  each); apply the same coalesced layout to the remaining types
+  (Q4_0/Q4_1/Q5_0/Q5_1/Q2_K/Q3_K/Q8_0).
 - **Async layer pipeline**: double-buffer two device layer slots and
   upload layer N+1 on a transfer queue while layer N computes
   (`max(load, compute)` instead of `load + compute`).

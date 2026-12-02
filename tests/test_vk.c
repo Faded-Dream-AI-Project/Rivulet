@@ -680,6 +680,42 @@ int main(void) {
         free(blocks); free(deq); free(xq); free(refq); free(outq);
     }
 
+    /* Q5_K: engine shape (qwen ffn_down: 896x4864).  The coalesced
+     * kernel consumes exactly one 8-byte quant chunk per lane, so an
+     * odd number of rows per group and a 19-super-block row both get
+     * exercised here. */
+    {
+        uint64_t nr = 896, nc = 4864, nb = nc / 256;
+        rv_q5_k_t *bl = malloc(nr * nb * sizeof(rv_q5_k_t));
+        float *dq = malloc(nr * nc * 4);
+        float *xx = malloc(nc * 4), *ref = malloc(nr * 4), *oo = malloc(nr * 4);
+        for (uint64_t i = 0; i < nr * nb; i++) {
+            for (size_t k = 0; k < sizeof(rv_q5_k_t); k++)
+                ((unsigned char *)bl)[i * sizeof(rv_q5_k_t) + k] = rand() & 0xff;
+            bl[i].d = t_f32_to_f16((rand() % 100) / 10000.0f);
+            bl[i].dmin = t_f32_to_f16((rand() % 100) / 10000.0f);
+        }
+        for (uint64_t i = 0; i < nc; i++) xx[i] = (float)(rand() % 2000 - 1000) / 1000.0f;
+        for (uint64_t r = 0; r < nr; r++)
+            rv_dequant_row(RV_TENSOR_Q5_K, bl + r * nb, dq + r * nc, nc);
+        double maxerr = 0;
+        for (uint64_t r = 0; r < nr; r++) {
+            float acc = 0;
+            for (uint64_t c = 0; c < nc; c++) acc += dq[r * nc + c] * xx[c];
+            ref[r] = acc;
+        }
+        int rc = rv_vk_matvec_typed(vk, RV_TENSOR_Q5_K, bl, nr, nc, xx, oo, 1);
+        for (uint64_t r = 0; r < nr; r++) {
+            double e = fabs((double)oo[r] - (double)ref[r]);
+            if (e > maxerr) maxerr = e;
+        }
+        printf("q5_k engine-shape %llux%llu: rc=%d maxerr %.6g %s\n",
+               (unsigned long long)nr, (unsigned long long)nc, rc, maxerr,
+               maxerr < 5e-3 ? "OK" : "FAIL");
+        if (rc != 0 || maxerr >= 5e-3) fails++;
+        free(bl); free(dq); free(xx); free(ref); free(oo);
+    }
+
     /* ---- generic block-type tester: random bytes vs rv_dequant_row ---- */
     {
         struct { int type; uint64_t bsz; const char *nm; uint32_t hdr; } ts[] = {

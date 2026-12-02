@@ -27,7 +27,7 @@ against llama.cpp as the reference oracle. Current coverage:
 | Sampling | greedy, temperature, top-k, top-p |
 | Chat | built-in raw, ChatML, Llama-3, Mistral, Gemma, Phi-3, Zephyr, Alpaca; auto-detected, `--template` / `--system` overrides |
 | Long context | sliding KV window / context shift (oldest half evicted) |
-| GPU | Vulkan compute for all 13 tensor types, GPU/hybrid modes, segmented weight cache |
+| GPU | Vulkan compute for all 13 tensor types, GPU/hybrid modes, segmented weight cache; warp-per-row-group kernels for Q4_K/Q5_K/Q6_K (Qwen3.5-4B reaches 4.7 tok/s and Llama-3.2-3B 7.9 tok/s on a GTX 1050 Ti, ~5-15x the CPU path) |
 | Multimodal | mmproj vision tower + embedding injection (SmolVLM2 verified) |
 | Tokenizer | byte-level BPE with qwen2 / llama3 / GPT-2 pretokenizers, special tokens, BOS handling |
 
@@ -85,6 +85,20 @@ generated tokens:
 | 1 | 418 MiB | 7.9 tok/s |
 | 4 | 463 MiB | 8.0 tok/s |
 | 24 (all) | 765 MiB | 9.5 tok/s |
+
+GPU, `--gpu` on a GTX 1050 Ti (4 GiB), greedy, 6 threads:
+
+| model | weights | CPU | GPU |
+| --- | --- | --- | --- |
+| Llama-3.2-3B-Instruct Q4_K_M | 2.0 GiB | 0.5 tok/s | **7.9 tok/s** |
+| Qwen3.5-4B Q4_K_M (`qwen35`) | 2.6 GiB | 0.9 tok/s | **4.7 tok/s** |
+
+The K-quant kernels (Q4_K/Q5_K/Q6_K) process 8 output rows per warp with
+contiguous weight reads and a subgroup reduction, two warps per workgroup
+(half-occupancy 32-thread blocks were the earlier limit). Larger dense
+models remain bound by storage: this machine's disk reads at ~535 MB/s,
+so a 27B Q8 file (31 GB) needs ~60 s of I/O per token no matter how fast
+the kernels are.
 
 ## Build
 

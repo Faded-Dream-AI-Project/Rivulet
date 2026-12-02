@@ -1,7 +1,7 @@
 # Rivulet — Project Status
 
-Honest, verification-based status. Last updated: Phase 2.8 session 9
-(2026-11-30). The Phase 1 section below is kept for history; later
+Honest, verification-based status. Last updated: Phase 3 GPU kernels
+(2026-12-02). The Phase 1 section below is kept for history; later
 sections supersede it (notably: tied embeddings work, context shift is
 implemented, and chat templates cover the llama family).
 "Working" means: I ran it and confirmed the result against llama.cpp
@@ -592,12 +592,9 @@ static CMake. Compared greedy raw completions with `llama-simple`
   `"A. True..."` vs `"The capital..."` — both plausible; this is a
   near-tie in the logits, not a math error (the 60-token exact match
   rules out a systematic bug)
-- CPU ~0.89 tok/s, GPU (`--gpu`) ~0.53 tok/s on the GTX 1050 Ti.
-  All 2.6 GiB of weights (including the tied head) are resident
-  (249 uploads, then ~15k cache hits); the GPU is slower because a
-  token issues ~249 synchronous matvec submissions. This is a
-  dispatch-overhead problem, not a bandwidth problem, and is now on
-  the Phase-3 roadmap.
+- CPU ~0.89 tok/s, GPU (`--gpu`) ~4.7 tok/s on the GTX 1050 Ti after
+  the Phase-3 kernel rewrite below (was 0.53 tok/s with the original
+  one-invocation-per-output-element shaders).
 
 ### Notes
 - Both challenge files now route through implemented code:
@@ -608,3 +605,66 @@ static CMake. Compared greedy raw completions with `llama-simple`
 - llama.cpp also ships `src/models/inkling2-loop.cpp`, so the Inkling
   reference exists even though no model config was provided. That is
   the next architecture target.
+
+## Phase 3: GPU kernel efficiency (2026-12-02)
+
+The GPU path used to be *slower* than CPU: 0.53 tok/s for Qwen3.5-4B
+against 0.89 on CPU. Per-dispatch instrumentation (added to
+`rv_vk_destroy`) showed 249 submissions at ~6.7 ms each and split the
+time by tensor type: Q5_K 1.2 GB/s, Q6_K 1.2 GB/s, Q4_K ~7 GB/s. The
+device was idle, so the problem was the kernels, not dispatch overhead.
+
+### Two root causes, both fixed
+
+1. **Uncoalesced weight reads.** Each shader invocation computed one
+   output element and looped over all columns; a warp therefore had 32
+   lanes walking 32 *different* weight rows, so every lane's load pulled
+   its own cache line and the useful bytes per transaction were tiny.
+   Q4_K/Q5_K/Q6_K now use a warp-per-row-group design
+   (`RV_VK_ROWS_PER_WG 8`): one warp produces 8 output rows, lane `t`
+   owns elements `[8t, 8t+8)` of every 256-element super-block, so the
+   warp's reads are contiguous. The 32 lane sums are folded with one
+   `subgroupAdd` instead of a shared-memory tree, weight bytes come in
+   as aligned `uvec2` loads, and the block scale/min are decoded once
+   per lane instead of once per output element. Two warps share each
+   workgroup: 32-thread blocks cannot fill a Pascal SM (32 blocks/SM
+   caps them at 50% occupancy), and this alone took Q4_K from 9 to
+   15-17 GB/s.
+   The three coalesced pipelines require subgroup size 32 with
+   arithmetic support; otherwise those tensor types fall back to the
+   CPU instead of computing a wrong half-warp reduction.
+2. **Uncached host staging memory.** `x`/`y` were placed in the
+   host-visible part of the *device-local* heap (the BAR window).
+   Writes were fine, but reading results back ran at ~25 MB/s and cost
+   1.09 s of a 2.8 s run. `pick_memtype` now prefers host-`CACHED`
+   system memory for `RV_MEM_HOST`; copies dropped to 0.01 s.
+
+### Measured (GTX 1050 Ti, 4 GiB, 6 threads, greedy)
+
+| quantity | before | after |
+| --- | --- | --- |
+| Q4_K matvec | ~7 GB/s | **17.1 GB/s** |
+| Q5_K matvec | 1.2 GB/s | **14.3 GB/s** |
+| Q6_K matvec | 1.2 GB/s | **24.1 GB/s** |
+| Qwen3.5-4B Q4_K_M GPU | 0.53 tok/s | **4.7 tok/s** (12 tok) |
+| Llama-3.2-3B Q4_K_M GPU | 0.51 tok/s | **7.9 tok/s** (24 tok) |
+| x/y copies per 12-token run | 1.09 s | 0.01 s |
+
+The K-quant peak is still below the card's ~112 GB/s, so more is
+available: the next steps are 2-D dispatch (rows x vectors) to remove
+the 1-D workgroup-count clamp, batching independent projections into one
+submission, and the same coalesced layout for Q4_0/Q4_1/Q5_0/Q5_1/
+Q2_K/Q3_K/Q8_0.
+
+### Verification
+
+- `build/test_vk`: known-answer q4_k tests, q4_k engine shape + cache
+  hit/interleave, q6_k engine shape (896x4864), new q5_k engine shape,
+  and all typed/generic tensor-type tests pass.
+- CPU vs GPU text is **identical** for Llama-3.2-3B (48-token story,
+  greedy); Qwen3.5-4B's 60-token greedy output still matches llama.cpp.
+- `make test` passes (quants, gguf, tokenizer, special, chat). The gguf
+  test now derives `block_count` from `general.architecture` and accepts
+  qwen35's fused `blk.0.attn_qkv.weight`; the special-token test falls
+  back to structural checks + roundtrip for models whose ChatML ids
+  differ (Qwen3.5), keeping the exact Qwen2.5 id oracle.

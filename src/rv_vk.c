@@ -30,6 +30,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <inttypes.h>
+#include <time.h>
 
 #define RV_VK_WG_SIZE 64
 
@@ -122,6 +123,10 @@ struct rv_vk {
     uint64_t highwater;                  /* device offset bump allocator */
     uint64_t uploads, upload_bytes;      /* stats */
     uint64_t hits, misses;
+    uint64_t dispatch_ns, dispatch_n;    /* wall time spent inside dispatches */
+    uint64_t lookup_ns;                  /* wall time spent in cache lookup */
+    uint64_t copy_ns;                    /* x upload + y download */
+    uint64_t type_ns[16], type_n[16], type_bytes[16]; /* per tensor type */
     struct wfree *free_list;
     uint64_t seg_active, seg_bump;       /* bump-allocator cursor */
 
@@ -140,6 +145,7 @@ struct rv_vk {
     VkPhysicalDeviceProperties props;
     VkPhysicalDeviceMemoryProperties memprops;
     uint64_t align;   /* min storage-buffer offset alignment (>= 4) */
+    int has_warp32;   /* compute subgroup arithmetic with subgroupSize 32 */
 };
 
 /* how a buffer should be placed */
@@ -175,10 +181,14 @@ static uint32_t pick_memtype(rv_vk *v, uint32_t type_bits, int mode) {
                 continue;
             /* system RAM, not the small BAR window */
             score = (coh ? 8 : 0) + (loc ? 0 : 4) + (cached ? 1 : 0);
-        } else { /* RV_MEM_HOST: x/y, tiny and read every dispatch */
+        } else { /* RV_MEM_HOST: x/y, written and read by the CPU on
+                  * every dispatch.  Host-cached system memory wins by a
+                  * mile: reading results back out of the uncached BAR
+                  * window runs at ~25 MB/s, which dominated a decode
+                  * step before this preference was added. */
             if (!vis)
                 continue;
-            score = (coh ? 8 : 0) + (loc ? 6 : 0) + (cached ? 1 : 0);
+            score = (coh ? 8 : 0) + (cached ? 16 : 0) + (loc ? 2 : 0);
         }
         if (score > best_score) {
             best_score = score;
@@ -386,6 +396,27 @@ rv_vk *rv_vk_create(int verbose) {
     v->align = (uint64_t)v->props.limits.minStorageBufferOffsetAlignment;
     if (v->align < 4)
         v->align = 4;
+    {
+        /* The coalesced K-quant shaders reduce a whole 32-lane workgroup
+         * with subgroupAdd(), which is only correct when the subgroup is
+         * exactly the 32 invocations we launched.  Anything else falls
+         * back to the CPU for those tensor types (see matvec_typed). */
+        VkPhysicalDeviceSubgroupProperties sp = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+        };
+        VkPhysicalDeviceProperties2 p2 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = &sp,
+        };
+        vkGetPhysicalDeviceProperties2(v->pdev, &p2);
+        v->has_warp32 = (sp.subgroupSize == 32) &&
+                        (sp.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+                        (sp.supportedOperations &
+                         VK_SUBGROUP_FEATURE_ARITHMETIC_BIT);
+        if (v->verbose)
+            RV_INFO("vulkan: subgroup size %u, warp32 kernels %s",
+                    sp.subgroupSize, v->has_warp32 ? "on" : "off (CPU fallback)");
+    }
 
     v->qfamily = find_compute_qfamily(v->pdev);
     if (v->qfamily == UINT32_MAX) {
@@ -457,12 +488,16 @@ rv_vk *rv_vk_create(int verbose) {
                "q8_0 pipeline");
     VKCHK_GOTO(make_pipeline(v, rv_vk_matvec_q4_0_spv, rv_vk_matvec_q4_0_spv_len, &v->pipe_q4_0),
                "q4_0 pipeline");
-    VKCHK_GOTO(make_pipeline(v, rv_vk_matvec_q4_k_spv, rv_vk_matvec_q4_k_spv_len, &v->pipe_q4_k),
-               "q4_k pipeline");
+    if (v->has_warp32) {
+        VKCHK_GOTO(make_pipeline(v, rv_vk_matvec_q4_k_spv, rv_vk_matvec_q4_k_spv_len, &v->pipe_q4_k),
+                   "q4_k pipeline");
+    }
     VKCHK_GOTO(make_pipeline(v, rv_vk_matvec_q5_0_spv, rv_vk_matvec_q5_0_spv_len, &v->pipe_q5_0),
                "q5_0 pipeline");
-    VKCHK_GOTO(make_pipeline(v, rv_vk_matvec_q6_k_spv, rv_vk_matvec_q6_k_spv_len, &v->pipe_q6_k),
-               "q6_k pipeline");
+    if (v->has_warp32) {
+        VKCHK_GOTO(make_pipeline(v, rv_vk_matvec_q6_k_spv, rv_vk_matvec_q6_k_spv_len, &v->pipe_q6_k),
+                   "q6_k pipeline");
+    }
     VKCHK_GOTO(make_pipeline(v, rv_vk_matvec_q4_1_spv, rv_vk_matvec_q4_1_spv_len, &v->pipe_q4_1),
                "q4_1 pipeline");
     VKCHK_GOTO(make_pipeline(v, rv_vk_matvec_q5_1_spv, rv_vk_matvec_q5_1_spv_len, &v->pipe_q5_1),
@@ -473,8 +508,10 @@ rv_vk *rv_vk_create(int verbose) {
                "q2_k pipeline");
     VKCHK_GOTO(make_pipeline(v, rv_vk_matvec_q3_k_spv, rv_vk_matvec_q3_k_spv_len, &v->pipe_q3_k),
                "q3_k pipeline");
-    VKCHK_GOTO(make_pipeline(v, rv_vk_matvec_q5_k_spv, rv_vk_matvec_q5_k_spv_len, &v->pipe_q5_k),
-               "q5_k pipeline");
+    if (v->has_warp32) {
+        VKCHK_GOTO(make_pipeline(v, rv_vk_matvec_q5_k_spv, rv_vk_matvec_q5_k_spv_len, &v->pipe_q5_k),
+                   "q5_k pipeline");
+    }
 
     VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VKCHK_GOTO(vkCreateFence(v->dev, &fci, NULL, &v->fence), "fence");
@@ -506,6 +543,26 @@ rv_vk *rv_vk_create(int verbose) {
                 VK_VERSION_MINOR(v->props.apiVersion),
                 VK_VERSION_PATCH(v->props.apiVersion),
                 v->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? "(CPU driver)" : "");
+        if (verbose > 1) {
+            RV_INFO("vulkan: max workgroups %u x %u x %u, workgroup size %u",
+                    v->props.limits.maxComputeWorkGroupCount[0],
+                    v->props.limits.maxComputeWorkGroupCount[1],
+                    v->props.limits.maxComputeWorkGroupCount[2],
+                    v->props.limits.maxComputeWorkGroupSize[0]);
+            for (uint32_t i = 0; i < v->memprops.memoryHeapCount; i++) {
+                const VkMemoryHeap *h = &v->memprops.memoryHeaps[i];
+                RV_INFO("vulkan: heap %u: %.0f MiB%s", i, h->size / 1048576.0,
+                        (h->flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) ? " device-local" : "");
+            }
+            for (uint32_t i = 0; i < v->memprops.memoryTypeCount; i++) {
+                const VkMemoryType *t = &v->memprops.memoryTypes[i];
+                RV_INFO("vulkan: type %u: heap %u%s%s%s%s", i, t->heapIndex,
+                        (t->propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ? " device-local" : "",
+                        (t->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ? " host-visible" : "",
+                        (t->propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ? " coherent" : "",
+                        (t->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? " cached" : "");
+            }
+        }
     }
     return v;
 fail:
@@ -549,6 +606,30 @@ void rv_vk_destroy(rv_vk *vk) {
                 (unsigned long long)vk->hits, (unsigned long long)vk->misses,
                 n, vk->used / 1048576.0, vk->wseg_n,
                 vk->wseg_cap / 1048576.0);
+        if (vk->dispatch_n) {
+            double dn = (double)vk->dispatch_n;
+            RV_INFO("vulkan: %llu dispatches: submit+wait %.1f s "
+                    "(%.3f ms each), cache lookup %.2f s, x/y copies %.2f s",
+                    (unsigned long long)vk->dispatch_n,
+                    (double)vk->dispatch_ns / 1e9,
+                    (double)vk->dispatch_ns / 1e6 / dn,
+                    (double)vk->lookup_ns / 1e9,
+                    (double)vk->copy_ns / 1e9);
+            static const char *tn[16] = {
+                "F32", "F16", "Q4_0", "Q4_1", "-", "-", "Q5_0", "Q5_1",
+                "Q8_0", "-", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "-",
+            };
+            for (int i = 0; i < 16; i++) {
+                if (!vk->type_n[i]) continue;
+                double sec = (double)vk->type_ns[i] / 1e9;
+                double gb = (double)vk->type_bytes[i] / 1e9;
+                RV_INFO("vulkan:   %-5s %6llu calls %7.3f s  %6.3f ms/call  "
+                        "%6.2f GB total  %6.2f GB/s",
+                        tn[i], (unsigned long long)vk->type_n[i], sec,
+                        (double)vk->type_ns[i] / 1e6 / (double)vk->type_n[i],
+                        gb, sec > 0 ? gb / sec : 0.0);
+            }
+        }
     }
     for (int i = 0; i < vk->wseg_n; i++) {
         if (vk->wseg[i].map) vkUnmapMemory(vk->dev, vk->wseg[i].m);
@@ -1165,12 +1246,65 @@ static uint64_t wbytes_for(int type, uint64_t rows, uint64_t cols) {
     }
 }
 
+static uint64_t now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+/* Some kernels parallelise over rows (one workgroup per group of output
+ * rows, cooperating along the columns for coalesced weight reads).  The
+ * value is the number of rows the workgroup produces; 0 means the
+ * generic layout (one invocation per output element). */
+#define RV_VK_ROWS_PER_WG 8
+#define RV_VK_QK_WARPS 2   /* warps per workgroup in the coalesced shaders */
+static int wg_rows(int type) {
+    switch (type) {
+    case RV_TENSOR_Q4_K:
+    case RV_TENSOR_Q5_K:
+    case RV_TENSOR_Q6_K:
+        return RV_VK_ROWS_PER_WG;
+    default:
+        return 0;
+    }
+}
+
+/* Number of workgroups needed to cover `rows` output rows times `nvec`
+ * vectors.  Warns once if the device limit would truncate the tail:
+ * the 1-D dispatch can only clamp, silently dropping rows, so this at
+ * least makes an overlong batch visible instead of wrong. */
+static uint32_t dispatch_groups(rv_vk *v, int type, uint64_t rows,
+                                uint64_t nvec) {
+    uint64_t total = rows * nvec;
+    uint64_t groups;
+    int wr = wg_rows(type);
+    if (wr)
+        groups = (((rows + (uint64_t)wr - 1) / (uint64_t)wr) * nvec
+                  + RV_VK_QK_WARPS - 1) / RV_VK_QK_WARPS;
+    else
+        groups = (total + RV_VK_WG_SIZE - 1) / RV_VK_WG_SIZE;
+    if (groups == 0)
+        groups = 1;
+    uint32_t lim = v->props.limits.maxComputeWorkGroupCount[0];
+    if (groups > lim) {
+        static int warned;
+        if (!warned) {
+            RV_WARN("vulkan: dispatch needs %llu workgroups, device allows "
+                    "%u; truncating (use a smaller prompt batch)",
+                    (unsigned long long)groups, lim);
+            warned = 1;
+        }
+        groups = lim;
+    }
+    return (uint32_t)groups;
+}
+
 /* core: dispatch rows [row0,row1) of W(rows x cols) times nvec input
  * vectors. offs = device offset of the W block. out stride = row1-row0
  * per vector. */
-static int dispatch_range(rv_vk *v, VkPipeline pipe, int wseg, uint64_t woff,
-                          uint64_t wlen, uint64_t cols, uint64_t row0,
-                          uint64_t row1, uint64_t nvec) {
+static int dispatch_range(rv_vk *v, VkPipeline pipe, int type, int wseg,
+                          uint64_t woff, uint64_t wlen, uint64_t cols,
+                          uint64_t row0, uint64_t row1, uint64_t nvec) {
     struct { uint32_t cols, row0, row1, nvec; } pc = {
         (uint32_t)cols, (uint32_t)row0, (uint32_t)row1, (uint32_t)nvec,
     };
@@ -1187,13 +1321,8 @@ static int dispatch_range(rv_vk *v, VkPipeline pipe, int wseg, uint64_t woff,
                             0, 1, &v->ds, 0, NULL);
     vkCmdPushConstants(v->cmd, v->playout,
                        VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-    uint64_t total = (row1 - row0) * nvec;
-    uint64_t groups = (total + RV_VK_WG_SIZE - 1) / RV_VK_WG_SIZE;
-    if (groups == 0)
-        groups = 1;
-    if (groups > v->props.limits.maxComputeWorkGroupCount[0])
-        groups = v->props.limits.maxComputeWorkGroupCount[0];
-    vkCmdDispatch(v->cmd, (uint32_t)groups, 1, 1);
+    uint32_t groups = dispatch_groups(v, type, row1 - row0, nvec);
+    vkCmdDispatch(v->cmd, groups, 1, 1);
     VKCHK(vkEndCommandBuffer(v->cmd), "end");
 
     VkSubmitInfo si = {
@@ -1201,9 +1330,18 @@ static int dispatch_range(rv_vk *v, VkPipeline pipe, int wseg, uint64_t woff,
         .commandBufferCount = 1,
         .pCommandBuffers = &v->cmd,
     };
+    uint64_t t_disp = now_ns();
     VKCHK(vkQueueSubmit(v->queue, 1, &si, v->fence), "submit");
     VKCHK(vkWaitForFences(v->dev, 1, &v->fence, VK_TRUE, UINT64_MAX), "wait");
     vkResetFences(v->dev, 1, &v->fence);
+    uint64_t dt = now_ns() - t_disp;
+    v->dispatch_ns += dt;
+    v->dispatch_n++;
+    if (type >= 0 && type < 16) {
+        v->type_ns[type] += dt;
+        v->type_n[type]++;
+        v->type_bytes[type] += wbytes_for(type, row1 - row0, cols);
+    }
     return 0;
 }
 
@@ -1215,19 +1353,27 @@ int rv_vk_matvec_typed(rv_vk *v, int type, const void *W,
     VkPipeline pipe = pipe_for(v, type);
     if (!pipe)
         return -1;
+    if (wg_rows(type) && !v->has_warp32)
+        return -1;              /* CPU fallback: see has_warp32 */
     uint64_t wb = wbytes_for(type, rows, cols);
     if (!wb)
         return -1;
     int wseg = 0;
     uint64_t off = 0;
+    uint64_t t_look = now_ns();
     if (wcache_get(v, W, wb, type, &wseg, &off) != 0)
         return -1;
+    v->lookup_ns += now_ns() - t_look;
     if (ensure_x(v, nvec * cols * 4) || ensure_y(v, nvec * rows * 4))
         return -1;
+    uint64_t t_copy = now_ns();
     memcpy(v->xmap, x, nvec * cols * 4);
-    if (dispatch_range(v, pipe, wseg, off, wb, cols, 0, rows, nvec) != 0)
+    v->copy_ns += now_ns() - t_copy;
+    if (dispatch_range(v, pipe, type, wseg, off, wb, cols, 0, rows, nvec) != 0)
         return -1;
+    t_copy = now_ns();
     memcpy(out, v->ymap, nvec * rows * 4);
+    v->copy_ns += now_ns() - t_copy;
     return 0;
 }
 
@@ -1254,6 +1400,8 @@ int rv_vk_matvec_range_begin(rv_vk *v, int type, const void *W,
     VkPipeline pipe = pipe_for(v, type);
     if (!pipe)
         return -1;
+    if (wg_rows(type) && !v->has_warp32)
+        return -1;              /* CPU fallback: see has_warp32 */
     uint64_t wb = wbytes_for(type, rows, cols);
     int wseg = 0;
     uint64_t off = 0;
@@ -1279,13 +1427,8 @@ int rv_vk_matvec_range_begin(rv_vk *v, int type, const void *W,
                             0, 1, &v->ds, 0, NULL);
     vkCmdPushConstants(v->cmd, v->playout,
                        VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-    uint64_t total = (row1 - row0) * nvec;
-    uint64_t groups = (total + RV_VK_WG_SIZE - 1) / RV_VK_WG_SIZE;
-    if (groups == 0)
-        groups = 1;
-    if (groups > v->props.limits.maxComputeWorkGroupCount[0])
-        groups = v->props.limits.maxComputeWorkGroupCount[0];
-    vkCmdDispatch(v->cmd, (uint32_t)groups, 1, 1);
+    uint32_t groups = dispatch_groups(v, type, row1 - row0, nvec);
+    vkCmdDispatch(v->cmd, groups, 1, 1);
     VKCHK(vkEndCommandBuffer(v->cmd), "end");
     VkSubmitInfo si = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,

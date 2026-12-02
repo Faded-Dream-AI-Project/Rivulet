@@ -1,5 +1,15 @@
 #version 450
-/* rivulet - Q4_K row matvec with in-shader dequant
+/* rivulet - Q4_K row matvec with in-shader dequant (coalesced, R rows/warp)
+ *
+ * One warp (32 lanes) computes R output rows of one input vector.
+ * Each lane owns 8 consecutive elements of every 256-element
+ * super-block, so the warp reads contiguous weight bytes (uint2 loads)
+ * and reduces with a single subgroup shuffle instead of a shared-memory
+ * barrier tree.  Doing R rows per warp means the input vector is read
+ * from L2 once per R rows instead of once per row - with cols=2560 the
+ * staged x traffic per row (10 KiB) dwarfs the weight row (1.4 KiB), so
+ * this is the dominant win on bandwidth-starved cards.
+ *
  * block (144 bytes, llama.cpp file order): d(f16), dmin(f16),
  * scales[12], qs[128]. QK_K = 256 elements per block.
  * Per 64-element sub-block pair:
@@ -7,11 +17,13 @@
  *   low  nibbles of 32 qs bytes -> first 32 elements  (d*sc - min*m)
  *   high nibbles                 -> next  32 elements
  */
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
 layout(local_size_x = 64) in;
 
 layout(set = 0, binding = 0) readonly buffer Wbuf { uint w[]; };
 layout(set = 0, binding = 1) readonly buffer Xbuf { float x[]; };
-layout(set = 0, binding = 2) buffer Ybuf  { float y[]; };
+layout(set = 0, binding = 2) buffer Ybuf { float y[]; };
 
 layout(push_constant) uniform PC {
     uint cols;
@@ -19,6 +31,8 @@ layout(push_constant) uniform PC {
     uint row1;
     uint nvec;
 } pc;
+
+#define ROWS_PER_WG 8u
 
 float hf(uint hbits) {
     uint sign = (hbits >> 15) & 0x1u;
@@ -69,44 +83,71 @@ void get_scale_min_k4(int j, uint sq_base, out uint sc, out uint m) {
 }
 
 void main() {
-    uint total = (pc.row1 - pc.row0) * pc.nvec;
-    uint id = gl_GlobalInvocationID.x;
-    if (id >= total) return;
-    uint vec = id / (pc.row1 - pc.row0);
-    uint r = pc.row0 + (id % (pc.row1 - pc.row0));
+    uint rows   = pc.row1 - pc.row0;
+    uint ngroups = (rows + ROWS_PER_WG - 1u) / ROWS_PER_WG;
+    /* two warps per workgroup, each owning one row-group: 32-thread
+     * blocks can only reach half the SM's warp slots (32 blocks/SM) */
+    uint gid    = gl_WorkGroupID.x * 2u + gl_LocalInvocationIndex / 32u;
+    uint ntotal = ngroups * pc.nvec;
+    if (gid >= ntotal) return;
+    uint vec    = gid / ngroups;
+    uint g      = gid % ngroups;
+    uint r0     = pc.row0 + g * ROWS_PER_WG;
+    uint nrow   = min(ROWS_PER_WG, pc.row1 - r0);
+    uint t      = gl_LocalInvocationIndex % 32u;   /* lane 0..31 */
 
-    uint nb = pc.cols / 256u;             /* super-blocks per row */
-    uint rowBytes = r * nb * 144u;
+    /* lane t owns elements [t*8, t*8+8) of every 256-block:
+     * chunk = t/4 (32-element group), base = chunk/2, nib = chunk&1,
+     * byte offset inside the group lb = (t%4)*8 (8-byte aligned). */
+    uint e0    = t * 8u;
+    uint chunk = e0 / 32u;
+    uint base  = chunk / 2u;
+    uint nib   = chunk & 1u;
+    uint lb    = e0 % 32u;
+
+    uint nb = pc.cols / 256u;              /* super-blocks per row */
     uint rowx = vec * pc.cols;
-    float acc = 0.0;
-    for (uint b = 0; b < nb; b++) {
-        uint boff = rowBytes + b * 144u;
-        /* struct layout (llama.cpp file order): d, dmin, scales[12],
-         * qs[128]. 144 % 4 == 0 so every block is word-aligned and
-         * the leading d/dmin sit cleanly in word 0. */
-        uint wd = w[boff >> 2];
-        float d = hf(wd & 0xffffu);
-        float dmin = hf(wd >> 16u);
 
-        uint sq_base = boff + 4u;        /* scales at +4 */
-        uint qs_base = boff + 16u;       /* qs bytes at +16 */
-        int is = 0;
-        for (uint j = 0; j < 256u; j += 64u) {
-            uint sc1, m1, sc2, m2;
-            get_scale_min_k4(is + 0, sq_base, sc1, m1);
-            get_scale_min_k4(is + 1, sq_base, sc2, m2);
-            float d1 = d * float(sc1), m1f = dmin * float(m1);
-            float d2 = d * float(sc2), m2f = dmin * float(m2);
-            uint qgroup = (j / 64u) * 32u;
-            for (uint l = 0; l < 32u; l++) {
-                uint p = uint(byte_at(qs_base + qgroup + l));
-                float lo = float(p & 15u);
-                float hi = float(p >> 4);
-                acc += (d1 * lo - m1f) * x[rowx + b * 256u + j + l];
-                acc += (d2 * hi - m2f) * x[rowx + b * 256u + j + 32u + l];
+    float acc[ROWS_PER_WG];
+    for (uint i = 0; i < ROWS_PER_WG; i++)
+        acc[i] = 0.0;
+
+    for (uint b = 0; b < nb; b++) {
+        /* the same input elements are reused for every row in the group */
+        uint xb = rowx + b * 256u + base * 64u + nib * 32u + lb;
+        float xv[8];
+        for (uint i = 0; i < 8u; i++)
+            xv[i] = x[xb + i];
+
+        uint qw_off = base * 32u + lb;     /* inside qs */
+        uint sq_j = base * 2u + nib;
+        for (uint rr = 0; rr < nrow; rr++) {
+            uint boff = (r0 + rr) * nb * 144u + b * 144u;
+            uint wd = w[boff >> 2];
+            float d = hf(wd & 0xffffu);
+            float dmin = hf(wd >> 16u);
+
+            uint sc, m;
+            get_scale_min_k4(int(sq_j), boff + 4u, sc, m);
+            float scale = d * float(sc);
+            float minv = dmin * float(m);
+
+            uint qw = (boff + 16u + qw_off) >> 2;
+            uvec2 qv = uvec2(w[qw], w[qw + 1u]);
+            float a = 0.0;
+            for (uint i = 0; i < 8u; i++) {
+                uint word = (i < 4u) ? qv.x : qv.y;
+                uint p = (word >> ((i & 3u) * 8u)) & 0xffu;
+                float q = (nib == 0u) ? float(p & 15u) : float(p >> 4);
+                a += (scale * q - minv) * xv[i];
             }
-            is += 2;
+            acc[rr] += a;
         }
     }
-    y[vec * (pc.row1 - pc.row0) + (r - pc.row0)] = acc;
+
+    for (uint rr = 0; rr < nrow; rr++) {
+        float s = subgroupAdd(acc[rr]);
+        if (t == 0u)
+            y[vec * rows + (r0 + rr - pc.row0)] = s;
+    }
 }

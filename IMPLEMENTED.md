@@ -198,8 +198,37 @@ Two families, selected from `tokenizer.ggml.model`:
 - Execution modes: `--cpu` (default), `--gpu` (all supported matvecs
   on device), `--hybrid` (row-split GPU-async + CPU-threads overlap,
   self-calibrating split at load), `--vk` = alias for `--gpu`
-- 13 shaders (one invocation per `(row, vector)`, batch + range via
-  push constants):
+- **Coalesced K-quant kernels** (Q4_K / Q5_K / Q6_K): a warp (32 lanes)
+  produces 8 output rows at a time (`RV_VK_ROWS_PER_WG`), each lane
+  owning 8 consecutive elements of every 256-element super-block. This
+  makes a warp's weight reads contiguous (the original
+  one-invocation-per-output-element layout had 32 lanes walking 32
+  different rows, so each load pulled its own cache line) and reuses
+  the input vector across 8 rows. The 32 lane sums are folded with one
+  `subgroupAdd` (GL_KHR_shader_subgroup_arithmetic) instead of a
+  shared-memory barrier tree, weight bytes are fetched with aligned
+  `uvec2` loads, and the block scale is decoded once per lane. Two
+  warps per workgroup (64 threads) recover the warp slots that
+  32-thread blocks cannot fill (Pascal allows 32 blocks/SM, so one warp
+  per block caps at 50% occupancy).
+  Measured on the GTX 1050 Ti: Q4_K 17.1 GB/s, Q5_K 14.3, Q6_K 24.1
+  (previously 1.2 GB/s for Q5_K/Q6_K). `rv_vk.c` grows the workgroup
+  count accordingly (`wg_rows()` returns 0 for the generic layout) and
+  falls back to CPU for these three types if the device's subgroup size
+  is not 32 or lacks subgroup arithmetic, so an older driver cannot
+  silently compute a half-warp reduction.
+- Per-dispatch accounting (`rv_vk_destroy` at verbose level): total
+  submit+wait, cache-lookup and x/y-copy time, plus a per-tensor-type
+  breakdown of calls, seconds, ms/call, total GB and achieved GB/s.
+  This is what identified the Q5_K/Q6_K bottleneck.
+- `x`/`y` staging buffers prefer host-**cached** system memory
+  (`pick_memtype`, `RV_MEM_HOST`). Reading results back out of the
+  uncached device-local BAR window ran at ~25 MB/s and cost ~40% of a
+  token; preferring `HOST_CACHED` dropped the copy time from 1.09 s to
+  0.01 s over a 12-token run.
+- 13 shaders, batch + range via push constants (Q4_K/Q5_K/Q6_K use the
+  warp-per-row-group layout above; the rest use one invocation per
+  `(row, vector)`):
   - `rv_vk_matvec_f32.comp` — F32
   - `rv_vk_matvec_f16.comp` — F16 (subnormal-correct in-shader decode)
   - `rv_vk_matvec_bf16.comp` — BF16

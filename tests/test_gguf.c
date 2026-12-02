@@ -46,14 +46,23 @@ int main(int argc, char **argv) {
     CHECK(g.version >= 2 && g.version <= 3, "version %u", g.version);
     CHECK(g.n_tensors > 10, "n_tensors = %llu", (unsigned long long)g.n_tensors);
     CHECK(strcmp(arch, "?") != 0, "architecture metadata present");
-    CHECK(rv_gguf_get_u32(&g, "qwen2.block_count",
-          rv_gguf_get_u32(&g, "llama.block_count",
-          rv_gguf_get_u32(&g, "qwen3.block_count", 0))) > 0, "block_count > 0");
+    /* every supported architecture names its block count "<arch>.block_count" */
+    char bkey[96];
+    snprintf(bkey, sizeof bkey, "%s.block_count", arch);
+    uint32_t n_blocks = rv_gguf_get_u32(&g, bkey,
+                          rv_gguf_get_u32(&g, "qwen2.block_count",
+                          rv_gguf_get_u32(&g, "llama.block_count", 0)));
+    CHECK(n_blocks > 0, "block_count > 0");
 
     const rv_tensor_info *te = rv_gguf_tensor(&g, "token_embd.weight");
     CHECK(te != NULL, "token_embd.weight present");
-    const rv_tensor_info *t = rv_gguf_tensor(&g, "blk.0.attn_q.weight");
-    CHECK(t != NULL, "blk.0.attn_q.weight present");
+    /* qwen35's block 0 is a linear-attention layer, so its fused
+     * projection replaces the usual separate Q projection. */
+    const int is_hybrid = strcmp(arch, "qwen35") == 0;
+    const char *attn_name = is_hybrid ? "blk.0.attn_qkv.weight"
+                                      : "blk.0.attn_q.weight";
+    const rv_tensor_info *t = rv_gguf_tensor(&g, attn_name);
+    CHECK(t != NULL, "%s present", attn_name);
     if (t) {
         CHECK(t->n_dims == 2, "attn_q n_dims %u", t->n_dims);
         CHECK(t->nbytes > 0, "attn_q nbytes");
